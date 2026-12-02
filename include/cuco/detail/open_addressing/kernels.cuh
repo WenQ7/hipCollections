@@ -354,6 +354,13 @@ struct find_buffer<Container, cuda::std::void_t<typename Container::mapped_type>
   using type = typename Container::mapped_type;  ///< Buffer type
 };
 
+template <typename Ref, typename = void>
+inline constexpr bool bulk_find_payload_enabled = false;
+
+template <typename Ref>
+inline constexpr bool bulk_find_payload_enabled<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_find_payload_enabled)>> = Ref::bulk_find_payload_enabled;
+
 /**
  * @brief Finds the equivalent container elements of all keys in the range `[first, first + n)`.
  *
@@ -441,10 +448,17 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_if_n(InputIt first,
       auto const tile = cg::tiled_partition<CGSize, cg::thread_block>(block);
       if (idx < n) {
         typename cuda::std::iterator_traits<InputIt>::value_type const key = *(first + idx);
-        auto const found                                                   = ref.find(tile, key);
+        if constexpr (bulk_find_payload_enabled<Ref>) {
+          auto const value = ref.find_payload(tile, key);
+          if (tile.thread_rank() == 0) {
+            *(output_begin + idx) = pred(*(stencil + idx)) ? value : sentinel;
+          }
+        } else {
+          auto const found = ref.find(tile, key);
 
-        if (tile.thread_rank() == 0) {
-          *(output_begin + idx) = pred(*(stencil + idx)) ? output(found) : sentinel;
+          if (tile.thread_rank() == 0) {
+            *(output_begin + idx) = pred(*(stencil + idx)) ? output(found) : sentinel;
+          }
         }
       }
     }

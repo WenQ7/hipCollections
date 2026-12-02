@@ -945,12 +945,50 @@ class open_addressing_ref_impl {
   [[nodiscard]] __device__ iterator
   find(cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey key) const noexcept
   {
+    return this->find_impl<false>(group, key);
+  }
+
+  // Used by the read-only bulk static_map find kernel to reuse the matching lane's bucket load.
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto find_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey key) const noexcept
+  {
+    return this->find_impl<true>(group, key);
+  }
+
+ private:
+  template <bool ReturnPayload, typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto find_impl(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey key) const noexcept
+  {
     auto probing_iter =
       probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
     auto const init_idx = *probing_iter;
+    auto const miss = [&]() {
+      if constexpr (ReturnPayload) {
+        return this->empty_value_sentinel();
+      } else {
+        return this->end();
+      }
+    };
 
     while (true) {
-      auto const bucket_slots = storage_ref_[*probing_iter];
+      auto const bucket_slots = [&]() {
+        if constexpr (ReturnPayload) {
+          static_assert(sizeof(bucket_type) == 8 && alignof(value_type) >= 8);
+          cuda::std::uint64_t packed;
+          __builtin_memcpy(&packed, this->get_slot_ptr(*probing_iter, 0), sizeof(packed));
+          // Keep the key and payload in one device load across the key-match calculation.
+#if defined(__HIP_DEVICE_COMPILE__)
+          asm volatile("" : "+v"(packed));
+#endif
+          bucket_type bucket;
+          __builtin_memcpy(&bucket, &packed, sizeof(packed));
+          return bucket;
+        } else {
+          return storage_ref_[*probing_iter];
+        }
+      }();
 
       auto const [state, intra_bucket_index] = [&]() {
         bucket_probing_results result{detail::equal_result::UNEQUAL, -1};
@@ -964,24 +1002,28 @@ class open_addressing_ref_impl {
         return result;
       }();
 
-      // Find a match for the probe key, thus return an iterator to the entry
       auto const group_finds_match = group.ballot(state == detail::equal_result::EQUAL);
       if (group_finds_match) {
         auto const src_lane = detail::__FFS((lane_mask)group_finds_match) - 1;
-        auto const res      = group.shfl(
-          reinterpret_cast<intptr_t>(this->get_slot_ptr(*probing_iter, intra_bucket_index)),
-          src_lane);
-        return iterator{reinterpret_cast<value_type*>(res)};
+        auto const slot = bucket_size == 1 or intra_bucket_index < 0 ? 0 : intra_bucket_index;
+        if constexpr (ReturnPayload) {
+          return group.shfl(this->extract_payload(bucket_slots[slot]), src_lane);
+        } else {
+          auto const address = group.shfl(
+            reinterpret_cast<intptr_t>(this->get_slot_ptr(*probing_iter, slot)), src_lane);
+          return iterator{reinterpret_cast<value_type*>(address)};
+        }
       }
 
       // Find an empty slot, meaning that the probe key isn't present in the container
-      if (group.any(state == detail::equal_result::EMPTY)) { return this->end(); }
+      if (group.any(state == detail::equal_result::EMPTY)) { return miss(); }
 
       ++probing_iter;
-      if (*probing_iter == init_idx) { return this->end(); }
+      if (*probing_iter == init_idx) { return miss(); }
     }
   }
 
+ public:
   /**
    * @brief Counts the occurrence of a given key contained in the container
    *

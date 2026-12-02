@@ -1317,6 +1317,13 @@ class operator_impl<
   static constexpr auto bucket_size = base_type::bucket_size;
 
  public:
+#if defined(__HIP_PLATFORM_AMD__)
+  static constexpr bool bulk_find_payload_enabled =
+    cg_size == 4 and bucket_size == 1 and sizeof(key_type) == 4 and
+    (cuda::std::is_same_v<typename base_type::mapped_type, cuda::std::uint32_t> or
+     cuda::std::is_same_v<typename base_type::mapped_type, cuda::std::int32_t>);
+#endif
+
   /**
    * @brief Finds an element in the map with key equivalent to the probe key.
    *
@@ -1358,6 +1365,17 @@ class operator_impl<
     auto const& ref_ = static_cast<ref_type const&>(*this);
     return ref_.impl_.find(group, key);
   }
+
+#if defined(__HIP_PLATFORM_AMD__)
+  // The bulk find kernel uses this read-only path when the mapped value fits in one lane shuffle.
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto find_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey key) const noexcept
+  {
+    auto const& ref_ = static_cast<ref_type const&>(*this);
+    return ref_.impl_.find_payload(group, key);
+  }
+#endif
 };
 
 template <typename Key,

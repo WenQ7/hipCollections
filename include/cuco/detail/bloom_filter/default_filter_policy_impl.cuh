@@ -112,7 +112,9 @@ class default_filter_policy_impl {
   template <class Extent>
   __device__ constexpr auto block_index(hash_result_type hash, Extent num_blocks) const
   {
-    return hash % num_blocks;
+    auto const n = static_cast<hash_result_type>(num_blocks);
+    if (n != 0 && (n & (n - 1)) == 0 && n == num_blocks) { return hash & (n - 1); }
+    return static_cast<hash_result_type>(hash % num_blocks);
   }
 
   __device__ constexpr word_type word_pattern(hash_result_type hash, std::uint32_t word_index) const

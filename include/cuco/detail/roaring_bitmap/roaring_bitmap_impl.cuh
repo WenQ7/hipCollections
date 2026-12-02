@@ -142,6 +142,13 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     cuda::std::uint16_t const upper = value >> 16;
     cuda::std::uint16_t const lower = value & 0xFFFF;
     cuda::std::uint16_t key;
+    auto const n = storage_ref_.metadata().num_containers;
+    if (n == 0) return false;
+    auto const* last = storage_ref_.key_cards() + (n - 1) * 2 * sizeof(cuda::std::uint16_t);
+    auto const maximum = Aligned ? aligned_load<cuda::std::uint16_t>(last)
+                                 : misaligned_load<cuda::std::uint16_t>(last);
+    if (upper > maximum) return false;
+
 
     if (storage_ref_.metadata().num_containers < binary_search_threshold) {
 // linear search
@@ -383,6 +390,7 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     // binary search in storage_ref_.buckets()
     cuda::std::uint32_t left  = 0;
     cuda::std::uint32_t right = storage_ref_.metadata().num_buckets;
+    if (right == 0 || bucket_key > storage_ref_.buckets()[right - 1].first) return false;
     while (left < right) {
       cuda::std::uint32_t mid = left + (right - left) / 2;
       if (storage_ref_.buckets()[mid].first == bucket_key) {
