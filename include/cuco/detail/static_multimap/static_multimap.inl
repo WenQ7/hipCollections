@@ -1015,7 +1015,8 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
   //   return cg_size();
   // }();
 
-  auto const grid_size = detail::grid_size(num_keys, cg_size());
+  constexpr auto block_size = 64;
+  auto const grid_size = detail::grid_size(num_keys, cg_size(), detail::default_stride(), block_size);
 
   auto counter = detail::counter_storage<size_type, Scope, allocator_type>{allocator_};
   counter.reset(stream);
@@ -1026,8 +1027,8 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
       if constexpr (uses_vector_load()) { return 32u; }
       return cg_size();
     }();
-    detail::retrieve<detail::default_block_size(), flushing_cg_size, cg_size(), buffer_size, is_outer>
-      <<<grid_size, detail::default_block_size(), 0, stream>>>(
+    detail::retrieve<block_size, flushing_cg_size, cg_size(), buffer_size, is_outer>
+      <<<grid_size, block_size, 0, stream>>>(
         first, num_keys, output_begin, counter.data(), view, key_equal);
   }
   else{
@@ -1037,8 +1038,8 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
       if constexpr (uses_vector_load()) { return 64u; }
       return cg_size();
     }();
-    detail::retrieve<detail::default_block_size(), flushing_cg_size, cg_size(), buffer_size, is_outer>
-      <<<grid_size, detail::default_block_size(), 0, stream>>>(
+    detail::retrieve<block_size, flushing_cg_size, cg_size(), buffer_size, is_outer>
+      <<<grid_size, block_size, 0, stream>>>(
         first, num_keys, output_begin, counter.data(), view, key_equal);
   }
 

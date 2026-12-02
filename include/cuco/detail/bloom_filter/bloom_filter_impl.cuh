@@ -297,7 +297,7 @@ class bloom_filter_impl {
       auto const num_keys = cuco::detail::distance(first, last);
       if (num_keys == 0) { return; }
 
-      auto constexpr block_size = cuco::detail::default_block_size();
+      auto constexpr block_size = 256;
       void const* kernel        = reinterpret_cast<void const*>(
         detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl>);
       auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
@@ -326,7 +326,7 @@ class bloom_filter_impl {
     if (num_keys == 0) { return; }
 
     auto constexpr cg_size    = add_optimal_cg_size();
-    auto constexpr block_size = cuco::detail::default_block_size();
+    auto constexpr block_size = 256;
     auto const grid_size =
       cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
 
@@ -355,7 +355,7 @@ class bloom_filter_impl {
   [[nodiscard]] __device__ bool contains(CG group, ProbeKey const& key) const
   {
     constexpr auto num_threads         = tile_size_v<CG>;
-    constexpr auto optimal_num_threads = contains_optimal_cg_size();
+    constexpr auto optimal_num_threads = (num_threads == 4 && words_per_block == 8 && sizeof(word_type) == 4) ? 4 : contains_optimal_cg_size();
     constexpr auto words_per_thread    = words_per_block / optimal_num_threads;
 
     // If single thread is optimal, use scalar contains
@@ -429,6 +429,17 @@ class bloom_filter_impl {
   {
     auto const num_keys = cuco::detail::distance(first, last);
     if (num_keys == 0) { return; }
+
+    // Use four readers per 32-byte block once the filter spans at least 128 MiB.
+    if constexpr (words_per_block == 8 && sizeof(word_type) == 4) {
+      if (static_cast<cuda::std::size_t>(num_blocks_) >= (1u << 22)) {
+        constexpr auto block_size = 128;
+        auto const grid = cuco::detail::grid_size(num_keys, 4, cuco::detail::default_stride(), block_size);
+        detail::bloom_filter_ns::contains_if_n<4, block_size>
+          <<<grid, block_size, 0, stream.get()>>>(first, num_keys, stencil, pred, output_begin, *this);
+        return;
+      }
+    }
 
     auto constexpr cg_size    = contains_optimal_cg_size();
     auto constexpr block_size = cuco::detail::default_block_size();

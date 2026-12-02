@@ -95,13 +95,13 @@ __global__ void hash_bench_kernel(Hasher hash,
 template <typename Hash>
 void hash_eval(nvbench::state& state, nvbench::type_list<Hash>)
 {
-  bool const materialize_result = false;
-  constexpr auto block_size     = 128;
+  bool const materialize_result = true;
+  constexpr auto block_size     = 256;
   auto const num_keys           = state.get_int64("NumInputs");
-  auto const grid_size          = (num_keys + block_size * 16 - 1) / block_size * 16;
+  auto const requested_blocks = (num_keys + block_size - 1) / block_size;
+  auto const grid_size = requested_blocks < 2048 ? requested_blocks : 2048;
 
-  thrust::device_vector<typename Hash::result_type> hash_values((materialize_result) ? num_keys
-                                                                                     : 1);
+  thrust::device_vector<typename Hash::result_type> hash_values(grid_size * block_size);
 
   state.add_element_count(num_keys);
 
@@ -141,12 +141,13 @@ void string_hash_eval(nvbench::state& state, nvbench::type_list<Hash>)
   static_assert(std::is_same_v<typename Hash::argument_type, cuda::std::byte>,
                 "Argument type must be cuda::std::byte");
 
-  bool const materialize_result = false;
+  bool const materialize_result = true;
   constexpr auto block_size     = 128;
   auto const num_keys           = state.get_int64("NumInputs");
   auto const min_length         = state.get_int64("MinLength");
   auto const max_length         = state.get_int64("MaxLength");
-  auto const grid_size          = (num_keys + block_size * 16 - 1) / block_size * 16;
+  auto const requested_blocks = (num_keys + block_size - 1) / block_size;
+  auto const grid_size = requested_blocks < 65536 ? requested_blocks : 65536;
 
   if (min_length > max_length) {
     state.skip("MinLength > MaxLength");
@@ -159,8 +160,7 @@ void string_hash_eval(nvbench::state& state, nvbench::type_list<Hash>)
   auto const& keys = sequences.first;
   // auto const& storage = sequences.second;
 
-  thrust::device_vector<typename Hash::result_type> hash_values((materialize_result) ? num_keys
-                                                                                     : 1);
+  thrust::device_vector<typename Hash::result_type> hash_values(grid_size * block_size);
 
   state.add_element_count(num_keys);
   // state.add_global_memory_reads<cuda::std::byte>(storage.size() * n_repeats);
@@ -192,7 +192,7 @@ NVBENCH_BENCH_TYPES(
                                        cuco::murmurhash3_x64_128<large_key<32>>>))
   .set_name("hash_function_eval")
   .set_type_axes_names({"Hash"})
-  .set_max_noise(cuco::benchmark::defaults::MAX_NOISE)
+  .set_criterion_param_float64("max-noise", cuco::benchmark::defaults::MAX_NOISE / 100.0)
   .add_int64_axis("NumInputs", {cuco::benchmark::defaults::N * 10});
 
 NVBENCH_BENCH_TYPES(
@@ -204,7 +204,7 @@ NVBENCH_BENCH_TYPES(
                                        cuco::murmurhash3_x64_128<cuda::std::byte>>))
   .set_name("string_hash_function_eval")
   .set_type_axes_names({"Hash"})
-  .set_max_noise(cuco::benchmark::defaults::MAX_NOISE)
+  .set_criterion_param_float64("max-noise", cuco::benchmark::defaults::MAX_NOISE / 100.0)
   .add_int64_axis("NumInputs", {cuco::benchmark::defaults::N / 4})
   .add_int64_axis("MinLength", {1, 4})
   .add_int64_axis("MaxLength", {4, 32, 64});
