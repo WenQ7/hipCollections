@@ -54,9 +54,14 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
 {
   namespace cg = cooperative_groups;
 
-  constexpr auto tile_size = HIPCO_DEVICE_WAVEFRONT_SIZE;//cuco::detail::warp_size();
-
-
+#if defined(__gfx938__)
+  // For 32-byte Bloom blocks, give each word its own lane and process eight tiles per wave.
+  constexpr auto tile_size = Ref::words_per_block == 8 && sizeof(typename Ref::word_type) == 4
+                               ? 8
+                               : HIPCO_DEVICE_WAVEFRONT_SIZE;
+#else
+  constexpr auto tile_size = HIPCO_DEVICE_WAVEFRONT_SIZE;
+#endif
   auto const tile_idx       = cuco::detail::global_thread_id() / tile_size;
   auto const n_tiles        = gridDim.x * BlockSize / tile_size;
   auto const items_per_tile = cuco::detail::int_div_ceil(n, n_tiles);
