@@ -189,3 +189,5 @@ ConfigureTest(BLOOM_FILTER_TEST
 # - roaring_bitmap ---------------------------------------------------------------------------------
 ConfigureTest(ROARING_BITMAP_TEST
     roaring_bitmap/contains_test.cu)
+
+ConfigureTest(BATCH_API_PARITY_TEST batch_api_parity_test.cu)

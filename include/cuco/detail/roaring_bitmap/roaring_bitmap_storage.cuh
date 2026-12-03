@@ -280,6 +280,18 @@ class roaring_bitmap_storage<cuda::std::uint32_t, Allocator> {
 
   ~roaring_bitmap_storage() = default;
 
+  roaring_bitmap_storage(typename ref_type::metadata_type const& metadata, Allocator const& alloc)
+    : allocator_{alloc},
+      metadata_{metadata},
+      data_{allocator_.allocate(metadata_.size_bytes),
+            cuco::detail::custom_deleter<cuda::std::size_t, allocator_type>{metadata_.size_bytes,
+                                                                            allocator_}},
+      ref_{data_.get(), metadata_}
+  {
+  }
+
+  [[nodiscard]] cuda::std::byte* mutable_data() noexcept { return data_.get(); }
+
   /**
    * @brief Constructs storage by copying bitmap data to device memory
    *

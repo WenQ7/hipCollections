@@ -646,6 +646,52 @@ class static_multiset {
                   InputIt last,
                   cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}}) const;
 
+  /** @brief Counts matches for the probe keys whose stencil passes the predicate. */
+  template <class InputIt, class StencilIt, class Predicate>
+  size_type count_if(InputIt first,
+                     InputIt last,
+                     StencilIt stencil,
+                     Predicate const& pred,
+                     cuda::stream_ref stream = {}) const;
+
+  /** @brief Counts selected probes with an explicit probe equality and hash. */
+  template <class InputIt, class StencilIt, class Predicate, class ProbeEqual, class ProbeHash>
+  size_type count_if(InputIt first,
+                     InputIt last,
+                     StencilIt stencil,
+                     Predicate const& pred,
+                     ProbeEqual const& probe_equal,
+                     ProbeHash const& probe_hash,
+                     cuda::stream_ref stream = {}) const;
+
+  /** @brief Retrieves matches for the probe keys whose stencil passes the predicate. */
+  template <class InputIt, class StencilIt, class Predicate, class OutputProbeIt, class OutputMatchIt>
+  std::pair<OutputProbeIt, OutputMatchIt> retrieve_if(InputIt first,
+                                                     InputIt last,
+                                                     StencilIt stencil,
+                                                     Predicate const& pred,
+                                                     OutputProbeIt output_probe,
+                                                     OutputMatchIt output_match,
+                                                     cuda::stream_ref stream = {}) const;
+
+  /** @brief Retrieves selected probes with an explicit probe equality and hash. */
+  template <class InputIt,
+            class StencilIt,
+            class Predicate,
+            class ProbeEqual,
+            class ProbeHash,
+            class OutputProbeIt,
+            class OutputMatchIt>
+  std::pair<OutputProbeIt, OutputMatchIt> retrieve_if(InputIt first,
+                                                     InputIt last,
+                                                     StencilIt stencil,
+                                                     Predicate const& pred,
+                                                     ProbeEqual const& probe_equal,
+                                                     ProbeHash const& probe_hash,
+                                                     OutputProbeIt output_probe,
+                                                     OutputMatchIt output_match,
+                                                     cuda::stream_ref stream = {}) const;
+
   /**
    * @brief Counts the occurrences of keys in `[first, last)` contained in the multiset
    *

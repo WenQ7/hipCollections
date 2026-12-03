@@ -25,6 +25,11 @@
 
 namespace cuco::experimental {
 
+namespace detail {
+template <class Allocator>
+class roaring_bitmap_builder;
+}
+
 /**
  * @brief GPU-accelerated container that owns a serialized Roaring bitmap.
  *
@@ -59,6 +64,27 @@ class roaring_bitmap {
   roaring_bitmap(cuda::std::byte const* bitmap,
                  Allocator const& alloc  = {},
                  cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}});
+
+  [[nodiscard]] static roaring_bitmap from_serialized(
+    cuda::std::byte const* bitmap, Allocator const& alloc = {}, cuda::stream_ref stream = {})
+  {
+    return roaring_bitmap{bitmap, alloc, stream};
+  }
+
+  /** @brief Builds a 32-bit bitmap from device indices in any order. */
+  template <class InputIt>
+  [[nodiscard]] static roaring_bitmap from_indices(
+    InputIt first, InputIt last, Allocator const& alloc = {}, cuda::stream_ref stream = {});
+
+  /** @brief Builds a 32-bit bitmap from nondecreasing device indices. */
+  template <class InputIt>
+  [[nodiscard]] static roaring_bitmap from_sorted_indices(
+    InputIt first, InputIt last, Allocator const& alloc = {}, cuda::stream_ref stream = {});
+
+  /** @brief Builds a 32-bit bitmap from strictly increasing device indices. */
+  template <class InputIt>
+  [[nodiscard]] static roaring_bitmap from_sorted_unique_indices(
+    InputIt first, InputIt last, Allocator const& alloc = {}, cuda::stream_ref stream = {});
 
   /**
    * @brief Copy constructor
@@ -180,6 +206,10 @@ class roaring_bitmap {
   [[nodiscard]] ref_type ref() const noexcept;
 
  private:
+  roaring_bitmap(detail::roaring_bitmap_builder<Allocator>& builder,
+                 Allocator const& alloc,
+                 cuda::stream_ref stream);
+
   storage_type storage_;  ///< Storage type
 };
 

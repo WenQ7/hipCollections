@@ -16,10 +16,53 @@
 
 #pragma once
 
+#include <cuco/detail/roaring_bitmap/roaring_bitmap_builder.cuh>
+
 #include <cuda/std/cstddef>
 #include <cuda/stream_ref>
 
 namespace cuco::experimental {
+
+template <class T, class Allocator>
+roaring_bitmap<T, Allocator>::roaring_bitmap(
+  detail::roaring_bitmap_builder<Allocator>& builder, Allocator const& alloc, cuda::stream_ref stream)
+  : storage_{builder.metadata(), alloc}
+{
+  builder.write(storage_.mutable_data(), stream);
+}
+
+template <class T, class Allocator>
+template <class InputIt>
+roaring_bitmap<T, Allocator> roaring_bitmap<T, Allocator>::from_indices(
+  InputIt first, InputIt last, Allocator const& alloc, cuda::stream_ref stream)
+{
+  static_assert(cuda::std::is_same_v<T, std::uint32_t>, "Building Roaring bitmaps requires 32-bit keys");
+  detail::roaring_bitmap_builder<Allocator> builder{
+    first, last, detail::roaring_input_order::unsorted, alloc, stream};
+  return roaring_bitmap{builder, alloc, stream};
+}
+
+template <class T, class Allocator>
+template <class InputIt>
+roaring_bitmap<T, Allocator> roaring_bitmap<T, Allocator>::from_sorted_indices(
+  InputIt first, InputIt last, Allocator const& alloc, cuda::stream_ref stream)
+{
+  static_assert(cuda::std::is_same_v<T, std::uint32_t>, "Building Roaring bitmaps requires 32-bit keys");
+  detail::roaring_bitmap_builder<Allocator> builder{
+    first, last, detail::roaring_input_order::sorted, alloc, stream};
+  return roaring_bitmap{builder, alloc, stream};
+}
+
+template <class T, class Allocator>
+template <class InputIt>
+roaring_bitmap<T, Allocator> roaring_bitmap<T, Allocator>::from_sorted_unique_indices(
+  InputIt first, InputIt last, Allocator const& alloc, cuda::stream_ref stream)
+{
+  static_assert(cuda::std::is_same_v<T, std::uint32_t>, "Building Roaring bitmaps requires 32-bit keys");
+  detail::roaring_bitmap_builder<Allocator> builder{
+    first, last, detail::roaring_input_order::sorted_unique, alloc, stream};
+  return roaring_bitmap{builder, alloc, stream};
+}
 
 template <class T, class Allocator>
 roaring_bitmap<T, Allocator>::roaring_bitmap(cuda::std::byte const* bitmap,

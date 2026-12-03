@@ -92,6 +92,8 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
   /// Whether container offsets are stored in the serialized data
   bool offsets_in_serialized_data = true;
 
+  roaring_bitmap_metadata() = default;
+
   /**
    * @brief Constructs metadata from a serialized bitmap
    *
@@ -192,6 +194,12 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
       }
       // buf now points past all containers
       buf = container_ptr;
+    }
+
+    if (num_containers == 0) {
+      size_bytes = static_cast<cuda::std::size_t>(cuda::std::distance(bitmap, buf));
+      valid = true;
+      return;
     }
 
     cuda::std::uint32_t card = 0;
