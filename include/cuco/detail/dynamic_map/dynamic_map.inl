@@ -30,7 +30,7 @@ constexpr dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator,
   Storage storage,
   Allocator const& alloc,
   cuda::stream_ref stream)
-  : map_{initial_capacity, empty_key_sentinel, empty_value_sentinel, pred,
+  : map_{initial_capacity, empty_key_sentinel, empty_value_sentinel, storage_key_equal{pred},
          probing_scheme, scope, storage, alloc, stream}
 {
 }
@@ -54,7 +54,8 @@ constexpr dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator,
   Storage storage,
   Allocator const& alloc,
   cuda::stream_ref stream)
-  : map_{initial_capacity, empty_key_sentinel, empty_value_sentinel, erased_key_sentinel, pred,
+  : map_{initial_capacity, empty_key_sentinel, empty_value_sentinel, erased_key_sentinel,
+         storage_key_equal{pred},
          probing_scheme, scope, storage, alloc, stream}
 {
 }
@@ -176,22 +177,24 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                "Invalid number of input keys for dynamic map growth");
   auto const count = static_cast<size_type>(incoming);
   auto const load_limit = map_.capacity() / 2;
-  // size() scans the slot array. Recount only when a conservative bound would force growth.
-  if (!count_is_exact_ && (count > load_limit || size_bound_ > load_limit - count)) {
-    size_bound_ = map_.size(stream);
-    count_is_exact_ = true;
+  auto const needs_space = count > load_limit || size_bound_ > load_limit - count;
+  auto bound = size_bound_;
+  auto exact = count_is_exact_;
+  if (needs_space && !exact) {
+    bound = map_.size(stream);
+    exact = true;
   }
-  CUCO_EXPECTS(count <= max_size - size_bound_, "Requested dynamic map size overflows");
-  auto const upper = size_bound_ + count;
+  CUCO_EXPECTS(count <= max_size - bound, "Requested dynamic map size overflows");
+  auto const upper = bound + count;
   reserve(upper, stream);
-  if (has_erased_slots_) {
-    // The static upsert kernels expect an empty slot when reserving a new key.
-    // Rehash once after erasing so a tombstone cannot hide an existing key later in a probe.
+  if (needs_space && has_erased_slots_) {
+    // Count erased slots against the load limit until a rebuild releases them.
     map_.rehash(stream);
     has_erased_slots_ = false;
   }
   // Record the upper bound before writing, in case the operation reports an error after a write.
   size_bound_ = upper;
+  count_is_exact_ = exact;
 }
 
 }  // namespace cuco::experimental

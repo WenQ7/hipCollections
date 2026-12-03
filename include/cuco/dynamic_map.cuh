@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cuco/detail/dynamic_map_kernels.cuh>
+#include <cuco/detail/equal_wrapper.cuh>
 #include <cuco/hash_functions.cuh>
 #include <cuco/static_map.cuh>
 #include <cuco/types.cuh>
@@ -59,7 +60,9 @@ template <class Key,
           class Allocator          = cuco::cuda_allocator<cuco::pair<Key, T>>,
           class Storage            = cuco::storage<1>>
 class dynamic_map {
-  using map_type = static_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>;
+  using storage_key_equal = cuco::detail::retain_erased_slots<KeyEqual>;
+  using map_type =
+    static_map<Key, T, Extent, Scope, storage_key_equal, ProbingScheme, Allocator, Storage>;
 
  public:
   static constexpr auto thread_scope = map_type::thread_scope;  ///< CUDA thread scope
@@ -67,7 +70,7 @@ class dynamic_map {
   using key_type    = typename map_type::key_type;    ///< Key type
   using value_type  = typename map_type::value_type;  ///< Key-value pair type
   using size_type   = typename map_type::size_type;   ///< Size type
-  using key_equal   = typename map_type::key_equal;   ///< Key equality comparator type
+  using key_equal   = KeyEqual;                      ///< Key equality comparator type
   using mapped_type = T;                              ///< Payload type
 
   dynamic_map(dynamic_map const&)            = delete;
@@ -241,14 +244,14 @@ class dynamic_map {
   [[nodiscard]] key_type empty_key_sentinel() const noexcept { return map_.empty_key_sentinel(); }
   [[nodiscard]] key_type erased_key_sentinel() const noexcept { return map_.erased_key_sentinel(); }
   [[nodiscard]] mapped_type empty_value_sentinel() const noexcept { return map_.empty_value_sentinel(); }
-  [[nodiscard]] key_equal key_eq() const noexcept { return map_.key_eq(); }
+  [[nodiscard]] key_equal key_eq() const noexcept { return map_.key_eq().predicate; }
   [[nodiscard]] auto hash_function() const noexcept { return map_.hash_function(); }
 
  private:
   void prepare_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
   map_type map_;
-  size_type size_bound_{};  ///< Upper bound on occupied slots after submitted writes.
+  size_type size_bound_{};  ///< Upper bound on live and erased slots after submitted writes.
   bool count_is_exact_{true};
   bool has_erased_slots_{false};
 };

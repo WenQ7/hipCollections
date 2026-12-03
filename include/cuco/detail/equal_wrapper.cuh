@@ -30,6 +30,23 @@ enum class equal_result : int32_t { UNEQUAL = 0, EQUAL = 1, EMPTY = 2, AVAILABLE
 
 enum class is_insert : bool { YES, NO };
 
+template <class KeyEqual>
+struct retain_erased_slots {
+  KeyEqual predicate;
+
+  template <class LHS, class RHS>
+  __device__ constexpr bool operator()(LHS const& lhs, RHS const& rhs) const
+  {
+    return predicate(lhs, rhs);
+  }
+};
+
+template <class KeyEqual>
+inline constexpr bool reuse_erased_slots = true;
+
+template <class KeyEqual>
+inline constexpr bool reuse_erased_slots<retain_erased_slots<KeyEqual>> = false;
+
 /**
  * @brief Key equality wrapper.
  *
@@ -73,6 +90,11 @@ struct equal_wrapper {
   template <typename LHS, typename RHS>
   __device__ constexpr equal_result equal_to(LHS const& lhs, RHS const& rhs) const noexcept
   {
+    if constexpr (!reuse_erased_slots<Equal>) {
+      if (cuco::detail::bitwise_compare(rhs, erased_sentinel_)) {
+        return equal_result::UNEQUAL;
+      }
+    }
     return equal_(lhs, rhs) ? equal_result::EQUAL : equal_result::UNEQUAL;
   }
 
@@ -97,10 +119,15 @@ struct equal_wrapper {
   __device__ constexpr equal_result operator()(LHS const& lhs, RHS const& rhs) const noexcept
   {
     if constexpr (IsInsert == is_insert::YES) {
-      return (cuco::detail::bitwise_compare(rhs, empty_sentinel_) or
-              cuco::detail::bitwise_compare(rhs, erased_sentinel_))
-               ? equal_result::AVAILABLE
-               : this->equal_to(lhs, rhs);
+      if constexpr (reuse_erased_slots<Equal>) {
+        return (cuco::detail::bitwise_compare(rhs, empty_sentinel_) or
+                cuco::detail::bitwise_compare(rhs, erased_sentinel_))
+                 ? equal_result::AVAILABLE
+                 : this->equal_to(lhs, rhs);
+      } else {
+        return cuco::detail::bitwise_compare(rhs, empty_sentinel_) ? equal_result::AVAILABLE
+                                                                 : this->equal_to(lhs, rhs);
+      }
     } else {
       return cuco::detail::bitwise_compare(rhs, empty_sentinel_) ? equal_result::EMPTY
                                                                  : this->equal_to(lhs, rhs);

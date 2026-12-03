@@ -30,6 +30,28 @@ struct even {
   __host__ __device__ bool operator()(int value) const { return value % 2 == 0; }
 };
 
+struct same_bucket {
+  __host__ __device__ std::uint32_t operator()(int) const { return 0; }
+};
+
+template <class T>
+struct counting_allocator : cuco::cuda_allocator<T> {
+  std::size_t* allocations;
+
+  explicit counting_allocator(std::size_t* count) : allocations{count} {}
+
+  template <class U>
+  counting_allocator(counting_allocator<U> const& other) noexcept : allocations{other.allocations}
+  {
+  }
+
+  T* allocate(std::size_t count)
+  {
+    ++*allocations;
+    return cuco::cuda_allocator<T>::allocate(count);
+  }
+};
+
 }  // namespace
 
 TEST_CASE("Bloom merge and intersection support owning and reference APIs")
@@ -168,6 +190,52 @@ TEST_CASE("Experimental dynamic map supports fused inserts through growth and de
   mapped = found;
   CHECK((std::vector<int>(mapped.begin(), mapped.end()) == std::vector<int>{17, 20, 30, 60}));
   CHECK(map.size() == 6);
+}
+
+TEST_CASE("Experimental dynamic map postpones tombstone rebuilds without hiding keys")
+{
+  using pair = cuco::pair<int, int>;
+  using allocator = counting_allocator<cuda::std::byte>;
+  using map_type = cuco::experimental::dynamic_map<
+    int, int, cuco::extent<std::size_t>, cuda::thread_scope_device, cuda::std::equal_to<int>,
+    cuco::linear_probing<4, same_bucket>, allocator, cuco::storage<2>>;
+  std::size_t allocations = 0;
+  map_type map{32, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1},
+               cuco::erased_key<int>{-2}, {}, {}, {}, {}, allocator{&allocations}};
+  auto const capacity = map.capacity();
+  auto initial = device_values({pair{1, 11}, pair{2, 22}, pair{3, 33}});
+  for (auto i = initial.begin(); i != initial.end(); ++i) { map.insert(i, i + 1); }
+
+  auto erased = device_values({1});
+  map.erase(erased.begin(), erased.end());
+  auto const before = allocations;
+  auto assign = device_values({pair{3, 77}});
+  auto apply = device_values({pair{2, 4}, pair{5, 50}});
+  auto fused = device_values({pair{3, 130}, pair{1, 100}});
+  thrust::device_vector<int> values(4);
+  thrust::device_vector<bool> inserted(2);
+  map.insert_or_assign(assign.begin(), assign.end());
+  map.insert_or_apply(apply.begin(), apply.end(), cuco::reduce::plus{});
+  map.insert_and_find(fused.begin(), fused.end(), values.begin(), inserted.begin());
+  CHECK(allocations == before);
+  thrust::host_vector<int> found = values;
+  thrust::host_vector<bool> flags = inserted;
+  CHECK(found[0] == 77);
+  CHECK(found[1] == 100);
+  CHECK_FALSE(flags[0]);
+  CHECK(flags[1]);
+
+  for (int i = 0; i < 32; ++i) {
+    map.erase(erased.begin(), erased.end());
+    map.insert_or_assign(fused.begin() + 1, fused.end());
+  }
+  CHECK(allocations > before);
+  CHECK(map.capacity() == capacity);
+  CHECK(map.size() == 4);
+  auto keys = device_values({1, 2, 3, 5});
+  map.find(keys.begin(), keys.end(), values.begin());
+  found = values;
+  CHECK((std::vector<int>(found.begin(), found.end()) == std::vector<int>{100, 26, 77, 50}));
 }
 
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
