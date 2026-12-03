@@ -335,6 +335,52 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
   }
 }
 
+template <int CGSize,
+          int BlockSize,
+          class InputIt,
+          class StencilIt,
+          class Predicate,
+          class OutputIt,
+          class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void contains_paired_if_n(
+  InputIt first,
+  cuco::detail::index_type n,
+  StencilIt stencil,
+  Predicate pred,
+  OutputIt result,
+  Ref ref)
+{
+  auto const block = cooperative_groups::this_thread_block();
+  auto const tile =
+    cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(block);
+  constexpr auto tiles_per_block = BlockSize / CGSize;
+  auto const stride = cuco::detail::grid_stride() / CGSize * 2;
+  auto const block_start = static_cast<cuco::detail::index_type>(blockIdx.x) * tiles_per_block * 2;
+  using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
+  for (auto i = block_start + threadIdx.x / CGSize; i < n; i += stride) {
+    auto const j = i + tiles_per_block;
+    bool first_found = false;
+    bool second_found = false;
+    bool const probe_first = pred(*(stencil + i));
+    bool const probe_second = j < n && pred(*(stencil + j));
+    if (probe_first && probe_second) {
+      probe_key const a = *(first + i);
+      probe_key const b = *(first + j);
+      auto const [has_a, has_b] = ref.contains_pair(tile, a, b);
+      first_found = has_a;
+      second_found = has_b;
+    } else if (probe_first) {
+      first_found = ref.contains(tile, probe_key{*(first + i)});
+    } else if (probe_second) {
+      second_found = ref.contains(tile, probe_key{*(first + j)});
+    }
+    if (tile.thread_rank() == 0) {
+      *(result + i) = first_found;
+      if (j < n) { *(result + j) = second_found; }
+    }
+  }
+}
+
 /**
  * @brief Helper to determine the buffer type for the find kernel
  *

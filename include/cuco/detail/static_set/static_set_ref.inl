@@ -570,6 +570,9 @@ class operator_impl<op::contains_tag,
   static constexpr auto bucket_size = base_type::bucket_size;
 
  public:
+  static constexpr bool bulk_contains_pair_enabled =
+    cg_size == 4 && bucket_size == 1 && (sizeof(value_type) == 4 || sizeof(value_type) == 8);
+
   /**
    * @brief Indicates whether the probe key `key` was inserted into the container.
    *
@@ -609,6 +612,15 @@ class operator_impl<op::contains_tag,
   {
     auto const& ref_ = static_cast<ref_type const&>(*this);
     return ref_.impl_.contains(group, key);
+  }
+
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto contains_pair(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey first,
+    ProbeKey second) const noexcept
+  {
+    return static_cast<ref_type const&>(*this).impl_.contains_pair(group, first, second);
   }
 };
 
