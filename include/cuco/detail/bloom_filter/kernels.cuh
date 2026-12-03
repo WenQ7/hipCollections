@@ -140,8 +140,14 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
     auto const tile = cg::tiled_partition<CGSize, cg::thread_block>(cg::this_thread_block());
     while (idx < n) {
       typename cuda::std::iterator_traits<InputIt>::value_type const& key = *(first + idx);
-      auto const found =
-        pred(*(stencil + idx)) ? ref.template contains<UseTileSize>(tile, key) : false;
+      auto const matches = [&] {
+        if constexpr (UseTileSize) {
+          return ref.template contains<true>(tile, key);
+        } else {
+          return ref.contains(tile, key);
+        }
+      };
+      auto const found = pred(*(stencil + idx)) ? matches() : false;
       if (tile.thread_rank() == 0) { *(out + idx) = found; }
       idx += loop_stride;
     }
