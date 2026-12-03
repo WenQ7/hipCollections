@@ -204,3 +204,57 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
   }
 }
+
+TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roaring_bitmap]")
+{
+  using cuda::std::byte;
+  using cuda::std::uint32_t;
+  using cuda::std::uint64_t;
+
+  constexpr uint32_t first_bucket = 0xfffffff0u;
+  constexpr uint32_t first_member = (9u << 16) + 7;
+  constexpr uint32_t last_member = (9u << 16) + 65535;
+  for (uint32_t step : {1u, 3u}) {
+    CAPTURE(step);
+    std::vector<byte> bytes;
+    auto append = [&](uint32_t value, unsigned width) {
+      for (unsigned i = 0; i < width; ++i) {
+        bytes.push_back(static_cast<byte>(value & 255));
+        value >>= 8;
+      }
+    };
+    append(3, 8);
+    for (uint32_t i = 0; i < 3; ++i) {
+      append(first_bucket + i * step, 4);
+      append(12346, 4);
+      append(1, 4);
+      append(9, 2);
+      append(1, 2);
+      append(16, 4);
+      append(7, 2);
+      append(65535, 2);
+    }
+
+    std::vector<uint64_t> queries;
+    std::vector<bool> expected;
+    for (uint32_t bucket = first_bucket - 1; bucket <= first_bucket + 2 * step + 1; ++bucket) {
+      auto const prefix = uint64_t{bucket} << 32;
+      auto const present =
+        bucket >= first_bucket && bucket <= first_bucket + 2 * step &&
+        (bucket - first_bucket) % step == 0;
+      queries.push_back(prefix | first_member);
+      queries.push_back(prefix | (first_member + 1));
+      queries.push_back(prefix | last_member);
+      expected.push_back(present);
+      expected.push_back(false);
+      expected.push_back(present);
+    }
+
+    cuco::experimental::roaring_bitmap<uint64_t> bitmap{bytes.data()};
+    thrust::device_vector<uint64_t> keys_device(queries.begin(), queries.end());
+    thrust::device_vector<bool> result(queries.size());
+    bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
+    thrust::host_vector<bool> actual = result;
+    REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+  }
+}
