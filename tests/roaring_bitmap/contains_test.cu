@@ -21,14 +21,18 @@
 #include <cuda/std/cstdint>
 #include <cuda/std/type_traits>
 #include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
 #include <thrust/logical.h>
 #include <thrust/universal_vector.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -131,4 +135,66 @@ TEST_CASE("roaring_bitmap bulk contains from RoaringFormatSpec testdata", "[roar
     REQUIRE(check<cuda::std::uint64_t>(path));
   }
 #endif
+}
+
+TEST_CASE("Roaring run containers preserve inclusive edges across search sizes", "[roaring_bitmap]")
+{
+  using cuda::std::byte;
+  using cuda::std::size_t;
+  using cuda::std::uint16_t;
+  using cuda::std::uint32_t;
+
+  constexpr std::array<uint16_t, 4> keys{11, 12, 23, 65535};
+  constexpr std::array<uint16_t, 4> run_counts{1, 7, 8, 12};
+  // Each pair is a start and a length minus one in the serialized run container.
+  constexpr std::array<std::pair<uint16_t, uint16_t>, 12> runs{
+    {{0, 0}, {2, 1}, {11, 0}, {40, 5}, {255, 7}, {812, 4},
+     {2048, 0}, {4095, 4}, {8192, 5}, {12288, 0}, {35000, 81}, {65530, 5}}};
+  std::vector<byte> bytes;
+  auto append = [&](uint32_t value, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) {
+      bytes.push_back(static_cast<byte>(value & 255));
+      value >>= 8;
+    }
+  };
+  append(12347u | (3u << 16), 4);
+  append(0xf, 1);
+  for (size_t i = 0; i < keys.size(); ++i) {
+    uint16_t cardinality = 0;
+    for (size_t j = 0; j < run_counts[i]; ++j) {
+      cardinality += runs[j].second + 1;
+    }
+    append(keys[i], 2);
+    append(cardinality - 1, 2);
+  }
+  auto offset = static_cast<uint32_t>(bytes.size() + keys.size() * sizeof(uint32_t));
+  for (auto count : run_counts) {
+    append(offset, 4);
+    offset += 2 + 4 * count;
+  }
+  for (auto count : run_counts) {
+    append(count, 2);
+    for (size_t j = 0; j < count; ++j) {
+      append(runs[j].first, 2);
+      append(runs[j].second, 2);
+    }
+  }
+
+  std::vector<uint32_t> queries;
+  std::vector<bool> expected;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    for (uint32_t lower = 0; lower < (1u << 16); ++lower) {
+      queries.push_back((uint32_t{keys[i]} << 16) | lower);
+      expected.push_back(std::any_of(runs.begin(), runs.begin() + run_counts[i], [&](auto run) {
+        return lower >= run.first && lower - run.first <= run.second;
+      }));
+    }
+  }
+
+  cuco::experimental::roaring_bitmap<uint32_t> bitmap{bytes.data()};
+  thrust::device_vector<uint32_t> keys_device(queries.begin(), queries.end());
+  thrust::device_vector<bool> result(queries.size());
+  bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
+  thrust::host_vector<bool> actual = result;
+  REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
 }

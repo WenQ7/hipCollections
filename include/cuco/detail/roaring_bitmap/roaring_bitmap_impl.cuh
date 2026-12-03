@@ -283,33 +283,38 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
   __device__ bool contains_run_container(cuda::std::byte const* container,
                                          cuda::std::uint16_t lower) const
   {
-    // TODO implement binary search
-    cuda::std::uint16_t num_runs;
-    if constexpr (Aligned) {
-      num_runs = aligned_load<cuda::std::uint16_t>(container);
-    } else {
-      num_runs = misaligned_load<cuda::std::uint16_t>(container);
+    auto const load_word = [] __device__(cuda::std::byte const* ptr) {
+      if constexpr (Aligned) { return aligned_load<cuda::std::uint16_t>(ptr); }
+      else { return misaligned_load<cuda::std::uint16_t>(ptr); }
+    };
+    auto const num_runs = static_cast<cuda::std::uint32_t>(load_word(container));
+    auto const run_ptr = [container] __device__(cuda::std::uint32_t i) {
+      return container + (2 * i + 1) * sizeof(cuda::std::uint16_t);
+    };
+
+    if (num_runs < binary_search_threshold) {
+      for (cuda::std::uint32_t i = 0; i < num_runs; ++i) {
+        auto const* ptr = run_ptr(i);
+        auto const start = load_word(ptr);
+        if (start > lower) { break; }
+        if (lower - start <= load_word(ptr + sizeof(cuda::std::uint16_t))) { return true; }
+      }
+      return false;
     }
 
-    cuda::std::uint16_t start;
-    cuda::std::uint32_t end;
-
-    for (cuda::std::uint32_t i = 0; i < num_runs; i++) {
-      // the first 16 bits of the run container denotes the number of runs
-      // followed by the sequence of runs as (start, end) U16 pairs
-      cuda::std::byte const* start_ptr = container + (i * 2 + 1) * sizeof(cuda::std::uint16_t);
-      // TODO load start+end in one instruction
-      if constexpr (Aligned) {
-        start = aligned_load<cuda::std::uint16_t>(start_ptr);
-        end   = static_cast<cuda::std::uint32_t>(start) +
-              aligned_load<cuda::std::uint16_t>(start_ptr + sizeof(cuda::std::uint16_t));
+    cuda::std::uint32_t left = 0;
+    auto right = num_runs;
+    while (left < right) {
+      auto const mid = left + (right - left) / 2;
+      auto const* ptr = run_ptr(mid);
+      auto const start = load_word(ptr);
+      if (start > lower) {
+        right = mid;
+      } else if (lower - start <= load_word(ptr + sizeof(cuda::std::uint16_t))) {
+        return true;
       } else {
-        start = misaligned_load<cuda::std::uint16_t>(start_ptr);
-        end   = static_cast<cuda::std::uint32_t>(start) +
-              misaligned_load<cuda::std::uint16_t>(start_ptr + sizeof(cuda::std::uint16_t));
+        left = mid + 1;
       }
-      if (start <= lower && end >= lower) { return true; }
-      if (start > lower) { break; }
     }
     return false;
   }
