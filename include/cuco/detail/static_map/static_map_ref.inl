@@ -651,22 +651,24 @@ class operator_impl<
   template <typename Value>
   __device__ constexpr bool attempt_insert_or_assign(value_type* slot, Value value) noexcept
   {
-    ref_type& ref_    = static_cast<ref_type&>(*this);
-    auto expected_key = ref_.impl_.empty_slot_sentinel().first;
-
-    cuda::atomic_ref<key_type, Scope> key_ref(slot->first);
-    auto const success = key_ref.compare_exchange_strong(
-      expected_key, static_cast<key_type>(value.first), cuda::memory_order_relaxed);
-
-    // if key success or key was already present in the map
-    if (success or (ref_.impl_.predicate().equal_to(value.first, expected_key) ==
-                    detail::equal_result::EQUAL)) {
-      // Update payload
-      cuda::atomic_ref<mapped_type, Scope> payload_ref(slot->second);
-      payload_ref.store(value.second, cuda::memory_order_relaxed);
-      return true;
+    auto& ref = static_cast<ref_type&>(*this);
+    if constexpr (cuda::std::is_same_v<Value, value_type> && cuco::detail::is_packable<value_type>()) {
+      // Publish a new key and its payload together. An existing key only needs a payload store.
+      auto const result = ref.impl_.packed_cas(slot, ref.impl_.empty_slot_sentinel(), value);
+      if (result == insert_result::SUCCESS) { return true; }
+      if (result != insert_result::DUPLICATE) { return false; }
+    } else {
+      auto expected_key = ref.impl_.empty_slot_sentinel().first;
+      cuda::atomic_ref<key_type, Scope> key_ref(slot->first);
+      auto const inserted = key_ref.compare_exchange_strong(
+        expected_key, static_cast<key_type>(value.first), cuda::memory_order_relaxed);
+      if (!inserted &&
+          ref.impl_.predicate().equal_to(value.first, expected_key) != detail::equal_result::EQUAL) {
+        return false;
+      }
     }
-    return false;
+    cuda::atomic_ref<mapped_type, Scope>{slot->second}.store(value.second, cuda::memory_order_relaxed);
+    return true;
   }
 };
 
