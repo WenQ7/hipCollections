@@ -1062,13 +1062,23 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
     auto const bucket_count = capacity_ / 16;
     if (warp_size() == 64 && bucket_count > 2 && bucket_count <= UINT32_MAX) {
       constexpr int threads = 256;
-      auto const num_blocks = detail::grid_size(num_keys, 8, detail::default_stride(), threads);
+      constexpr int queries_per_block = 1024;
+      auto const num_blocks = (num_keys - 1) / queries_per_block + 1;
       auto const size       = static_cast<std::uint32_t>(bucket_count);
       using divisor         = detail::gfx938_multimap::bucket_divisor;
-      detail::gfx938_multimap::retrieve<threads>
-        <<<detail::bulk_grid_limit_gfx938(num_blocks), threads, 0, stream>>>(
-          first, num_keys, output_begin, counter.data(), view, cuco::default_hash_function<Key>{},
-          cuco::default_hash_function<Key>{1}, key_equal, divisor{size}, divisor{size - 1});
+      // The dispatch packet stores its work-item count in a 32-bit field.
+      if (num_blocks <= UINT32_MAX / threads) {
+        detail::gfx938_multimap::retrieve<threads, queries_per_block>
+          <<<num_blocks, threads, 0, stream>>>(
+            first, num_keys, output_begin, counter.data(), view, cuco::default_hash_function<Key>{},
+            cuco::default_hash_function<Key>{1}, key_equal, divisor{size}, divisor{size - 1});
+      } else {
+        auto const grid = detail::grid_size(num_keys, 8, detail::default_stride(), threads);
+        detail::gfx938_multimap::retrieve<threads>
+          <<<detail::bulk_grid_limit_gfx938(grid), threads, 0, stream>>>(
+            first, num_keys, output_begin, counter.data(), view, cuco::default_hash_function<Key>{},
+            cuco::default_hash_function<Key>{1}, key_equal, divisor{size}, divisor{size - 1});
+      }
       return output_begin + counter.load_to_host(stream);
     }
   }

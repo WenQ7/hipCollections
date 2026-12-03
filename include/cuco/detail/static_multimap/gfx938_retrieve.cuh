@@ -17,7 +17,14 @@
 
 namespace cuco::detail::gfx938_multimap {
 
-template <int Threads, class InputIt, class OutputIt, class Counter, class View, class Hash, class Eq>
+template <int Threads,
+          int QueriesPerBlock = 0,
+          class InputIt,
+          class OutputIt,
+          class Counter,
+          class View,
+          class Hash,
+          class Eq>
 CUCO_KERNEL __launch_bounds__(Threads) void retrieve(InputIt first,
                                                      std::int64_t n,
                                                      OutputIt output,
@@ -36,6 +43,7 @@ CUCO_KERNEL __launch_bounds__(Threads) void retrieve(InputIt first,
   constexpr int bucket_slots = 16;
   constexpr int buffer_slots = 128;  // at most two matches per lane in one probe window
   static_assert(Threads % wave_size == 0 && sizeof(pair_type) == 8);
+  static_assert(QueriesPerBlock % (Threads / lanes) == 0);
 
   auto const wave  = cg::tiled_partition<wave_size, cg::thread_block>(cg::this_thread_block());
   auto const tile  = cg::tiled_partition<lanes, cg::thread_block>(cg::this_thread_block());
@@ -57,11 +65,18 @@ CUCO_KERNEL __launch_bounds__(Threads) void retrieve(InputIt first,
     used = 0;
   };
 
-  auto const stride = static_cast<std::int64_t>(gridDim.x) * Threads / lanes;
-  auto const start  = (static_cast<std::int64_t>(blockIdx.x) * Threads + threadIdx.x - lane) / lanes;
-  for (auto base = start; base < n; base += stride) {
+  constexpr auto tiles_per_block = Threads / lanes;
+  constexpr bool consecutive = QueriesPerBlock != 0;
+  auto const first_query =
+    static_cast<std::int64_t>(blockIdx.x) * (consecutive ? QueriesPerBlock : tiles_per_block);
+  auto const start = first_query + (threadIdx.x - lane) / lanes;
+  auto const stride =
+    consecutive ? tiles_per_block : static_cast<std::int64_t>(gridDim.x) * tiles_per_block;
+  auto const end =
+    consecutive && first_query + QueriesPerBlock < n ? first_query + QueriesPerBlock : n;
+  for (auto base = start; base < end; base += stride) {
     auto const query = base + lane / lanes;
-    bool active      = query < n;
+    bool active      = query < end;
     std::int32_t const key = active ? static_cast<std::int32_t>(*(first + query)) : empty;
     auto bucket = buckets.remainder(primary(key));
     std::uint32_t step = 0;
