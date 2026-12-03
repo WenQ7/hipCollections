@@ -250,6 +250,10 @@ class dynamic_map {
  private:
   void prepare_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
+  template <class InputIt>
+  void prepare_upsert(InputIt first, InputIt last, cuco::detail::index_type incoming,
+                      cuda::stream_ref stream);
+
   map_type map_;
   size_type size_bound_{};  ///< Upper bound on live and erased slots after submitted writes.
   bool count_is_exact_{true};

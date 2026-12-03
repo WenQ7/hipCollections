@@ -6,6 +6,9 @@
 #include <cuco/detail/error.hpp>
 #include <cuco/detail/utils.hpp>
 
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -117,7 +120,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_insert(incoming, stream);
+  prepare_upsert(first, last, incoming, stream);
   count_is_exact_ = false;
   map_.insert_or_assign(first, last, stream);
 }
@@ -136,7 +139,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_insert(incoming, stream);
+  prepare_upsert(first, last, incoming, stream);
   count_is_exact_ = false;
   map_.insert_and_find(first, last, found, inserted, stream);
 }
@@ -155,9 +158,66 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_insert(incoming, stream);
+  prepare_upsert(first, last, incoming, stream);
   count_is_exact_ = false;
   map_.insert_or_apply(first, last, op, stream);
+}
+
+template <typename Key,
+          typename T,
+          typename Extent,
+          cuda::thread_scope Scope,
+          typename KeyEqual,
+          typename ProbingScheme,
+          typename Allocator,
+          typename Storage>
+template <class InputIt>
+void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::prepare_upsert(
+  [[maybe_unused]] InputIt first,
+  [[maybe_unused]] InputIt last,
+  cuco::detail::index_type incoming,
+  cuda::stream_ref stream)
+{
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  using input_value = typename cuda::std::iterator_traits<InputIt>::value_type;
+  if constexpr (cuda::std::is_same_v<input_value, value_type>) {
+    constexpr size_type samples = 256;
+    auto const load_limit = map_.capacity() / 2;
+    if (load_limit >= (1u << 20) && size_bound_ != 0 && size_bound_ <= load_limit &&
+        static_cast<std::uintmax_t>(incoming) <= std::numeric_limits<size_type>::max()) {
+      auto const count = static_cast<size_type>(incoming);
+      auto const spare = load_limit - size_bound_;
+      if (count > spare) {
+        auto const required_hits = count - spare;
+        auto const worth_counting = [&] {
+          if (count <= samples) { return true; }
+          // Read one key from each interval when the incoming upper bound would force growth.
+          auto const step = count / samples;
+          auto const key_at = [first, step] __device__(size_type index) {
+            auto const offset = (index * 0x9e3779b97f4a7c15ull) % step;
+            value_type const value{*(first + index * step + offset)};
+            return value.first;
+          };
+          auto const begin = thrust::make_transform_iterator(
+            thrust::make_counting_iterator(size_type{0}), key_at);
+          auto const hits = map_.count(begin, begin + samples, stream);
+          auto const estimated_hits = hits * step + hits * (count % samples) / samples;
+          // Allow two samples of rounding and sampling error around the growth boundary.
+          return required_hits <= estimated_hits ||
+                 required_hits - estimated_hits <= 2 * step;
+        }();
+        if (worth_counting) {
+          auto const key = [] __device__(value_type const& value) { return value.first; };
+          auto const hits = map_.count(thrust::make_transform_iterator(first, key),
+                                       thrust::make_transform_iterator(last, key), stream);
+          // Each miss reserves one slot even when the batch repeats a missing key.
+          incoming -= static_cast<cuco::detail::index_type>(hits);
+        }
+      }
+    }
+  }
+#endif
+  prepare_insert(incoming, stream);
 }
 
 template <typename Key,
@@ -172,7 +232,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   cuco::detail::index_type incoming, cuda::stream_ref stream)
 {
   constexpr auto max_size = std::numeric_limits<size_type>::max();
-  CUCO_EXPECTS(incoming > 0 &&
+  CUCO_EXPECTS(incoming >= 0 &&
                  static_cast<std::uintmax_t>(incoming) <= max_size,
                "Invalid number of input keys for dynamic map growth");
   auto const count = static_cast<size_type>(incoming);
