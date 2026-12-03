@@ -412,6 +412,9 @@ class open_addressing_ref_impl {
           if (eq_res == detail::equal_result::EQUAL) { return false; }
         }
         if (eq_res == detail::equal_result::AVAILABLE) {
+          if constexpr (not allows_duplicates) {
+            if (this->match_before_reuse(key, slot_content) != this->end()) { return false; }
+          }
           auto const intra_bucket_index = cuda::std::distance(bucket_slots.begin(), &slot_content);
           switch (attempt_insert(
             this->get_slot_ptr(*probing_iter, intra_bucket_index), slot_content, val)) {
@@ -489,6 +492,12 @@ class open_addressing_ref_impl {
       if (group_contains_available) {
         auto const src_lane = cuco::detail::__FFS((lane_mask)group_contains_available) - 1;
         auto status         = insert_result::CONTINUE;
+        if constexpr (SupportsErase && not allows_duplicates) {
+          if (this->match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index) !=
+              this->end()) {
+            return false;
+          }
+        }
         if (group.thread_rank() == static_cast<unsigned int>(src_lane)) {
           if constexpr (SupportsErase) {
             status = attempt_insert(this->get_slot_ptr(*probing_iter, intra_bucket_index),
@@ -569,6 +578,13 @@ class open_addressing_ref_impl {
           return {iterator{slot_ptr}, false};
         }
         if (eq_res == detail::equal_result::AVAILABLE) {
+          auto const existing = this->match_before_reuse(key, bucket_slots[i]);
+          if (existing != this->end()) {
+            if constexpr (has_payload) {
+              this->wait_for_payload(existing->second, this->empty_value_sentinel());
+            }
+            return {existing, false};
+          }
           switch (this->attempt_insert_stable(slot_ptr, bucket_slots[i], val)) {
             case insert_result::SUCCESS: {
               return {iterator{slot_ptr}, true};
@@ -657,6 +673,17 @@ class open_addressing_ref_impl {
       auto const group_contains_available = group.ballot(state == detail::equal_result::AVAILABLE);
       if (group_contains_available) {
         auto const src_lane = cuco::detail::__FFS((lane_mask)group_contains_available) - 1;
+        auto const existing =
+          this->match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index);
+        if (existing != this->end()) {
+          if constexpr (has_payload) {
+            if (group.thread_rank() == 0) {
+              this->wait_for_payload(existing->second, this->empty_value_sentinel());
+            }
+            group.sync();
+          }
+          return {existing, false};
+        }
         auto const res      = group.shfl(reinterpret_cast<intptr_t>(slot_ptr), src_lane);
         auto const status   = [&, target_idx = intra_bucket_index]() {
           if (group.thread_rank() != src_lane) { return insert_result::CONTINUE; }
@@ -2104,6 +2131,44 @@ class open_addressing_ref_impl {
     do {
       current = ref.load(cuda::std::memory_order_relaxed);
     } while (cuco::detail::bitwise_compare(current, sentinel));
+  }
+
+  [[nodiscard]] __device__ bool can_reuse_erased() const noexcept
+  {
+    if constexpr (not allows_duplicates && detail::reuse_erased_slots<key_equal>) {
+      return !cuco::detail::bitwise_compare(this->erased_key_sentinel(),
+                                           this->empty_key_sentinel());
+    }
+    return false;
+  }
+
+  [[nodiscard]] __device__ bool is_erased(value_type const& slot) const noexcept
+  {
+    return cuco::detail::bitwise_compare(this->extract_key(slot), this->erased_key_sentinel());
+  }
+
+  // A tombstone does not terminate a probe. A matching key can still be in a later slot.
+  template <class ProbeKey>
+  [[nodiscard]] __device__ iterator match_before_reuse(ProbeKey const& key,
+                                                       value_type const& slot) const noexcept
+  {
+    if (can_reuse_erased() && is_erased(slot)) { return this->find(key); }
+    return this->end();
+  }
+
+  template <class ProbeKey, class ParentCG>
+  [[nodiscard]] __device__ iterator match_before_reuse(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey const& key,
+    unsigned owner,
+    bucket_type const& bucket,
+    int index) const noexcept
+  {
+    if (can_reuse_erased() &&
+        group.any(group.thread_rank() == owner && is_erased(bucket[index]))) {
+      return this->find(group, key);
+    }
+    return this->end();
   }
 
   // TODO: Clean up the sentinel handling since it's duplicated in ref and equal wrapper
