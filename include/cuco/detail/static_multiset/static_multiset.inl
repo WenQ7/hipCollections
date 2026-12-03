@@ -32,6 +32,10 @@
 // THE SOFTWARE.
 
 #include <cuco/detail/bitwise_compare.cuh>
+#if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
+#include <cuco/detail/static_multiset/gfx938_retrieve.cuh>
+#include <cuco/detail/storage/counter_storage.cuh>
+#endif
 #include <cuco/detail/utility/cuda.hpp>
 #include <cuco/detail/utils.hpp>
 #include <cuco/operator.hpp>
@@ -520,6 +524,23 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
   OutputMatchIt output_match,
   cuda::stream_ref stream) const
 {
+#if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
+  using probe_type = typename cuda::std::iterator_traits<InputProbeIt>::value_type;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<probe_type, Key> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> && cg_size == 4 &&
+                bucket_size == 2) {
+    auto const n = detail::distance(first, last);
+    if (n == 0) { return {output_probe, output_match}; }
+    auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator()};
+    counter.reset(stream.get());
+    namespace kernel = detail::gfx938_multiset;
+    auto const blocks = detail::grid_size(n, cg_size, kernel::queries_per_tile, kernel::block_size);
+    kernel::retrieve<<<blocks, kernel::block_size, 0, stream.get()>>>(
+      first, n, output_probe, output_match, counter.data(), this->ref(op::count));
+    auto const written = counter.load_to_host(stream.get());
+    return {output_probe + written, output_match + written};
+  }
+#endif
   return impl_->retrieve(first, last, output_probe, output_match, this->ref(op::retrieve), stream);
 }
 
