@@ -33,6 +33,9 @@
 
 #include "hip/hip_runtime.h"
 
+#if defined(CUCO_GFX938_MULTIMAP_RETRIEVE) && CUCO_GFX938_MULTIMAP_RETRIEVE
+#include <cuco/detail/static_multimap/gfx938_retrieve.cuh>
+#endif
 #include <cuco/detail/storage/counter_storage.cuh>
 #include <cuco/detail/utility/cuda.hpp>
 #include <cuco/detail/utils.cuh>
@@ -1022,6 +1025,24 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
   auto counter = detail::counter_storage<size_type, Scope, allocator_type>{allocator_};
   counter.reset(stream);
 
+#if defined(CUCO_GFX938_MULTIMAP_RETRIEVE) && CUCO_GFX938_MULTIMAP_RETRIEVE
+  using default_probe = cuco::legacy::double_hashing<8, cuco::default_hash_function<Key>>;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<Value, std::int32_t> &&
+                cuda::std::is_same_v<ProbeSequence, default_probe>) {
+    auto const bucket_count = capacity_ / 16;
+    if (warp_size() == 64 && bucket_count > 2 && bucket_count <= UINT32_MAX) {
+      constexpr int threads = 256;
+      auto const num_blocks = detail::grid_size(num_keys, 8, detail::default_stride(), threads);
+      auto const size       = static_cast<std::uint32_t>(bucket_count);
+      using divisor         = detail::gfx938_multimap::bucket_divisor;
+      detail::gfx938_multimap::retrieve<threads>
+        <<<detail::bulk_grid_limit_gfx938(num_blocks), threads, 0, stream>>>(
+          first, num_keys, output_begin, counter.data(), view, cuco::default_hash_function<Key>{},
+          cuco::default_hash_function<Key>{1}, key_equal, divisor{size}, divisor{size - 1});
+      return output_begin + counter.load_to_host(stream);
+    }
+  }
+#endif
   if(warp_size() == 32){
     constexpr auto buffer_size = uses_vector_load() ? (32u * 3u) : (cg_size() * 3u);
     auto const flushing_cg_size = [&]() {
