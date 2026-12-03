@@ -488,6 +488,8 @@ class bloom_filter_ref {
   [[nodiscard]] __host__ __device__ constexpr extent_type block_extent() const noexcept;
 
  private:
+  template <class, class, cuda::thread_scope, class, class>
+  friend class bloom_filter;
   impl_type impl_;  ///< Object containing the Blocked Bloom Filter implementation
 };
 }  // namespace cuco

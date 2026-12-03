@@ -42,11 +42,37 @@
 #include <thrust/sequence.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+#include <cuco/detail/bloom_filter/block_coverage.cuh>
+#include <catch2/catch_test_macros.hpp>
+#endif
 #include <catch2/generators/catch_generators.hpp>
 
 #include <exception>
 
 using size_type = int32_t;
+
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+TEST_CASE("Bloom block coverage includes exactly the reachable fingerprint bits")
+{
+  using cuco::detail::bloom_filter_ns::reachable_word_mask;
+  for (unsigned int fixed_bits = 22; fixed_bits <= 26; ++fixed_bits) {
+    auto const index_mask = (std::uint64_t{1} << fixed_bits) - 1;
+    for (std::uint32_t sample = 0; sample < 64; ++sample) {
+      auto const block = static_cast<std::uint32_t>((sample * 2654435761u) & index_mask);
+      for (unsigned int word = 0; word < 8; ++word) {
+        auto const shift = 5 * word;
+        std::uint32_t expected = 0;
+        for (std::uint64_t bit = 0; bit < 32; ++bit) {
+          auto const hash = (block & ~(std::uint64_t{31} << shift)) | (bit << shift);
+          if ((hash & index_mask) == block) { expected |= std::uint32_t{1} << bit; }
+        }
+        REQUIRE(reachable_word_mask(block, fixed_bits, word) == expected);
+      }
+    }
+  }
+}
+#endif
 
 template <typename Filter>
 void test_unique_sequence(Filter& filter, size_type num_keys)

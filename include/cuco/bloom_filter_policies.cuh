@@ -94,6 +94,12 @@ class default_filter_policy {
    */
   __device__ constexpr hash_result_type hash(hash_argument_type const& key) const;
 
+  /** @brief Returns the number of fingerprint bits requested per key. */
+  [[nodiscard]] __host__ __device__ constexpr std::uint32_t pattern_bits() const noexcept
+  {
+    return impl_.pattern_bits();
+  }
+
   /**
    * @brief Determines the filter block a key is added into.
    *

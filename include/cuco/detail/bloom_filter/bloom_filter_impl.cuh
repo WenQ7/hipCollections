@@ -34,6 +34,9 @@
 #pragma once
 
 #include <cuco/detail/bloom_filter/kernels.cuh>
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+#include <cuco/detail/bloom_filter/block_coverage.cuh>
+#endif
 #include <cuco/detail/error.hpp>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/detail/utility/cuda.hpp>
@@ -572,18 +575,20 @@ class bloom_filter_impl {
   [[nodiscard]] __device__ bool contains(ProbeKey const& key) const
   {
     auto const hash_value = policy_.hash(key);
-
-    auto const stored_pattern = this->vec_load_words<words_per_block>(
-      policy_.block_index(hash_value, num_blocks_) * words_per_block);
-
-    bool result = true;
-    contains_functor<decltype(hash_value), decltype(stored_pattern), policy_type> functor{
-      hash_value, stored_pattern, policy_, &result};
-    cuda::static_for<words_per_block>(functor);
-    if (!result) { return false; }
-
-    return true;
+    return contains_hash(hash_value, policy_.block_index(hash_value, num_blocks_));
   }
+
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  template <class ProbeKey, class Output>
+  [[nodiscard]] __device__ bool contains_with_coverage(ProbeKey const& key,
+                                                       Output flags,
+                                                       bool covered_result) const
+  {
+    auto const hash  = policy_.hash(key);
+    auto const block = policy_.block_index(hash, num_blocks_);
+    return flags[block] ? covered_result : contains_hash(hash, block);
+  }
+#endif
 
   template <class CG, class ProbeKey>
   [[nodiscard]] __device__ bool contains(CG group, ProbeKey const& key) const
@@ -638,6 +643,25 @@ class bloom_filter_impl {
     stream.wait();
 #endif
   }
+
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  template <class InputIt, class OutputIt>
+  __host__ bool try_bulk_coverage(InputIt first, InputIt last, OutputIt output_begin,
+                                  cuda::stream_ref stream) const noexcept
+  {
+    if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> &&
+                  thrust::is_contiguous_iterator<OutputIt>::value &&
+                  (thrust::is_contiguous_iterator<InputIt>::value ||
+                   bloom_filter_ns::integral_counting_iterator<InputIt>)) {
+      using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
+      if constexpr (cuda::std::is_same_v<value_type, bool> ||
+                    cuda::std::is_same_v<value_type, std::uint8_t>) {
+        return try_covered_query(first, last, output_begin, stream);
+      }
+    }
+    return false;
+  }
+#endif
 
   template <class InputIt, class OutputIt>
   __host__ void contains_async(InputIt first,
@@ -789,6 +813,61 @@ class bloom_filter_impl {
   // memory_to_use, cuda_thread_scope<NewScope> scope = {}) const noexcept;
 
  private:
+  template <class HashValue, class Index>
+  [[nodiscard]] __device__ bool contains_hash(HashValue hash, Index block) const
+  {
+    auto const stored = this->vec_load_words<words_per_block>(block * words_per_block);
+#pragma unroll words_per_block
+    for (std::uint32_t i = 0; i < words_per_block; ++i) {
+      auto const mask = policy_.word_pattern(hash, i);
+      if ((stored[i] & mask) != mask) { return false; }
+    }
+    return true;
+  }
+
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  template <class InputIt, class OutputIt>
+  __host__ bool try_covered_query(InputIt first, InputIt last, OutputIt output, cuda::stream_ref stream) const
+  {
+    auto const count = static_cast<std::uint64_t>(num_blocks_);
+    auto const n     = cuco::detail::distance(first, last);
+    // Amortize one pass over the filter and the output suffix over at least 64 queries per block.
+    if (count < (1u << 22) || count > (1u << 26) || !cuda::std::has_single_bit(count) ||
+        n < static_cast<std::int64_t>(count * 64) || policy_.pattern_bits() != words_per_block) {
+      return false;
+    }
+    auto* out = thrust::unwrap_contiguous_iterator(output);
+    if (!bloom_filter_ns::disjoint_bytes(out, n, words_, count * words_per_block * sizeof(word_type))) {
+      return false;
+    }
+    if constexpr (thrust::is_contiguous_iterator<InputIt>::value) {
+      auto const* keys = thrust::unwrap_contiguous_iterator(first);
+      if (!bloom_filter_ns::disjoint_bytes(out, n, keys, std::uint64_t(n) * sizeof(*keys))) {
+        return false;
+      }
+    }
+
+    // On the caller's stream, write coverage into the output suffix, use it to probe the
+    // prefix, then replace every temporary flag with its actual query result.
+    auto const prefix     = n - static_cast<std::int64_t>(count) - 2;
+    auto* flags           = out + prefix;
+    auto const num_blocks = static_cast<std::uint32_t>(count);
+    constexpr int threads = 128;
+    auto const fixed_bits = cuda::std::countr_zero(count);
+    bloom_filter_ns::select_block_coverage<<<1, 256, 0, stream.get()>>>(
+      words_, num_blocks, fixed_bits, flags);
+    bloom_filter_ns::build_block_coverage<<<(num_blocks + 255) / 256, 256, 0, stream.get()>>>(
+      words_, num_blocks, fixed_bits, flags);
+    auto const grid = cuco::detail::grid_size(prefix, 4, cuco::detail::default_stride(), threads);
+    bloom_filter_ns::probe_block_coverage<threads>
+      <<<cuda::std::min<cuco::detail::index_type>(grid, 131072), threads, 0, stream.get()>>>(
+        first, prefix, out, flags, num_blocks, *this);
+    contains_if_async(first + prefix, last, thrust::constant_iterator<bool>{true},
+                      cuda::std::identity{}, flags, stream);
+    return true;
+  }
+#endif
+
   template <uint32_t NumWords>
   __device__ constexpr cuda::std::array<word_type, NumWords> vec_load_words(size_type index) const
   {

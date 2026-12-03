@@ -446,11 +446,28 @@ class bloom_filter {
   [[nodiscard]] __host__ constexpr ref_type<> ref() const noexcept;
 
  private:
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  // A scheduling hint only. Direct writes and duplicate keys cannot affect membership decisions.
+  void note_bulk_insert(std::uint64_t n) noexcept
+  {
+    auto const blocks = static_cast<std::uint64_t>(ref_.block_extent());
+    if (blocks < (1u << 22) || blocks > (1u << 26)) { return; }
+    auto const limit = blocks * 224;
+    auto hint = cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>{submitted_keys_};
+    auto old = hint.load(cuda::memory_order_relaxed);
+    while (old < limit) {
+      auto const next = old + cuda::std::min(limit - old, n);
+      if (hint.compare_exchange_weak(old, next, cuda::memory_order_relaxed)) { break; }
+    }
+  }
+#endif
   allocator_type allocator_;  ///< Allocator used to allocate device-accessible storage
   std::unique_ptr<typename ref_type<>::filter_block_type,
                   detail::custom_deleter<std::size_t, allocator_type>>
     data_;          ///< Storage of the current `bloom_filter` object
   ref_type<> ref_;  ///< Device ref of the current `bloom_filter` object
+  // Keep the owning object's layout consistent across single- and multi-architecture builds.
+  alignas(8) mutable std::uint64_t submitted_keys_{};
 };
 }  // namespace cuco
 
