@@ -575,10 +575,6 @@ class open_addressing_ref_impl {
         if (eq_res == detail::equal_result::AVAILABLE) {
           switch (this->attempt_insert_stable(slot_ptr, bucket_slots[i], val)) {
             case insert_result::SUCCESS: {
-              if constexpr (has_payload) {
-                // wait to ensure that the write to the value part also took place
-                this->wait_for_payload(slot_ptr->second, this->empty_value_sentinel());
-              }
               return {iterator{slot_ptr}, true};
             }
             case insert_result::DUPLICATE: {
@@ -674,12 +670,6 @@ class open_addressing_ref_impl {
 
         switch (static_cast<insert_result>(group.shfl(to_underlying_t(status), src_lane))) {
           case insert_result::SUCCESS: {
-            if (static_cast<int>(group.thread_rank()) == src_lane) {
-              if constexpr (has_payload) {
-                // wait to ensure that the write to the value part also took place
-                this->wait_for_payload(slot_ptr->second, this->empty_value_sentinel());
-              }
-            }
             group.sync();
             return {iterator{reinterpret_cast<value_type*>(res)}, true};
           }
