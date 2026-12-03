@@ -216,11 +216,13 @@ TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roa
   using cuda::std::uint32_t;
   using cuda::std::uint64_t;
 
-  constexpr uint32_t first_bucket = 0xfffffff0u;
+  constexpr uint32_t first_bucket = 0xffffff80u;
   constexpr uint32_t first_member = (9u << 16) + 7;
   constexpr uint32_t last_member = (9u << 16) + 65535;
   for (uint32_t step : {1u, 3u}) {
-    CAPTURE(step);
+    auto const count = step == 1 ? 3u : 16u;
+    auto const last_bucket = first_bucket + (count - 1) * step;
+    CAPTURE(step, count);
     std::vector<byte> bytes;
     auto append = [&](uint32_t value, unsigned width) {
       for (unsigned i = 0; i < width; ++i) {
@@ -228,8 +230,8 @@ TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roa
         value >>= 8;
       }
     };
-    append(3, 8);
-    for (uint32_t i = 0; i < 3; ++i) {
+    append(count, 8);
+    for (uint32_t i = 0; i < count; ++i) {
       append(first_bucket + i * step, 4);
       append(12346, 4);
       append(1, 4);
@@ -242,10 +244,10 @@ TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roa
 
     std::vector<uint64_t> queries;
     std::vector<bool> expected;
-    for (uint32_t bucket = first_bucket - 1; bucket <= first_bucket + 2 * step + 1; ++bucket) {
+    for (uint32_t bucket = first_bucket - 1; bucket <= last_bucket + 1; ++bucket) {
       auto const prefix = uint64_t{bucket} << 32;
       auto const present =
-        bucket >= first_bucket && bucket <= first_bucket + 2 * step &&
+        bucket >= first_bucket && bucket <= last_bucket &&
         (bucket - first_bucket) % step == 0;
       queries.push_back(prefix | first_member);
       queries.push_back(prefix | (first_member + 1));
