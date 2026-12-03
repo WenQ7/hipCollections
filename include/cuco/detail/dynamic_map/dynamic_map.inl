@@ -181,7 +181,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 #if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
   using input_value = typename cuda::std::iterator_traits<InputIt>::value_type;
   if constexpr (cuda::std::is_same_v<input_value, value_type>) {
-    constexpr size_type samples = 256;
+    constexpr size_type samples = 1024;
     auto const load_limit = map_.capacity() / 2;
     if (load_limit >= (1u << 20) && size_bound_ != 0 && size_bound_ <= load_limit &&
         static_cast<std::uintmax_t>(incoming) <= std::numeric_limits<size_type>::max()) {
@@ -202,9 +202,13 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
             thrust::make_counting_iterator(size_type{0}), key_at);
           auto const hits = map_.count(begin, begin + samples, stream);
           auto const estimated_hits = hits * step + hits * (count % samples) / samples;
-          // Allow two samples of rounding and sampling error around the growth boundary.
-          return required_hits <= estimated_hits ||
-                 required_hits - estimated_hits <= 2 * step;
+          if (required_hits <= estimated_hits) { return true; }
+          auto const deficit = required_hits - estimated_hits;
+          auto const sample_deficit = std::uint64_t{1} + (deficit - 1) / step;
+          // Allow one estimated standard deviation near the growth boundary.
+          // The precise count below still determines whether the keys fit.
+          auto const variance = hits * (samples - hits);
+          return sample_deficit * sample_deficit * samples <= variance;
         }();
         if (worth_counting) {
           auto const key = [] __device__(value_type const& value) { return value.first; };
