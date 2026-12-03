@@ -52,7 +52,7 @@
 #include <cstdint>
 
 template <typename Ref, typename InputIt, typename OutputIt>
-__global__ void estimate_kernel(cuco::sketch_size_kb sketch_size_kb,
+__global__ __launch_bounds__(512) void estimate_kernel(cuco::sketch_size_kb sketch_size_kb,
                                 InputIt in,
                                 size_t n,
                                 OutputIt out)

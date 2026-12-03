@@ -169,7 +169,7 @@ class hyperloglog_impl {
    */
   __host__ constexpr void clear_async(cuda::stream_ref stream) noexcept
   {
-    auto constexpr block_size = 1024;
+    auto constexpr block_size = cuco::detail::default_block_size();
     cuco::hyperloglog_ns::detail::clear<<<1, block_size, 0, stream.get()>>>(*this);
   }
 
@@ -203,8 +203,81 @@ class hyperloglog_impl {
   template <class InputIt>
   __host__ constexpr void add_async(InputIt first, InputIt last, cuda::stream_ref stream)
   {
-    this->add_if_async(
-      first, last, cuda::constant_iterator<bool>{true}, cuda::std::identity{}, stream);
+    auto const num_items = cuco::detail::distance(first, last);
+    if (num_items == 0) { return; }
+
+    int grid_size         = 0;
+    int block_size        = 0;
+    auto const shmem_bytes = sketch_bytes();
+    void const* kernel    = nullptr;
+
+    // In case the input iterator represents a contiguous memory segment we can employ efficient
+    // vectorized loads
+    if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
+      auto const ptr                  = thrust::raw_pointer_cast(&first[0]);
+      auto constexpr max_vector_bytes = 32;
+      auto const alignment =
+        1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | max_vector_bytes);
+      auto const vector_size = alignment / sizeof(value_type);
+
+      switch (vector_size) {
+        case 2:
+          kernel = reinterpret_cast<void const*>(
+            cuco::hyperloglog_ns::detail::add_shmem_vectorized<2, hyperloglog_impl>);
+          break;
+        case 4:
+          kernel = reinterpret_cast<void const*>(
+            cuco::hyperloglog_ns::detail::add_shmem_vectorized<4, hyperloglog_impl>);
+          break;
+        case 8:
+          kernel = reinterpret_cast<void const*>(
+            cuco::hyperloglog_ns::detail::add_shmem_vectorized<8, hyperloglog_impl>);
+          break;
+        case 16:
+          kernel = reinterpret_cast<void const*>(
+            cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl>);
+          break;
+      };
+    }
+
+    if (kernel != nullptr and this->try_reserve_shmem(kernel, shmem_bytes)) {
+      if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
+        // We make use of the occupancy calculator to get the minimum number of blocks which still
+        // saturates the GPU. This reduces the shmem initialization overhead and atomic contention
+        // on the final register array during the merge phase.
+        CUCO_CUDA_TRY(
+          cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, shmem_bytes, 256));
+
+        auto const ptr      = thrust::raw_pointer_cast(&first[0]);
+        void* kernel_args[] = {
+          (void*)(&ptr),  // TODO can't use reinterpret_cast since it can't cast away const
+          (void*)(&num_items),
+          reinterpret_cast<void*>(this)};
+        CUCO_CUDA_TRY(
+          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, shmem_bytes, stream.get()));
+      }
+    } else {
+      kernel = reinterpret_cast<void const*>(
+        cuco::hyperloglog_ns::detail::add_shmem<InputIt, hyperloglog_impl>);
+      void* kernel_args[] = {(void*)(&first), (void*)(&num_items), reinterpret_cast<void*>(this)};
+      if (this->try_reserve_shmem(kernel, shmem_bytes)) {
+        CUCO_CUDA_TRY(
+          cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, shmem_bytes, 256));
+
+        CUCO_CUDA_TRY(
+          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, shmem_bytes, stream.get()));
+      } else {
+        // Computes sketch directly in global memory. (Fallback path in case there is not enough
+        // shared memory avalable)
+        kernel = reinterpret_cast<void const*>(
+          cuco::hyperloglog_ns::detail::add_gmem<InputIt, hyperloglog_impl>);
+
+        CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, 0, 256));
+
+        CUCO_CUDA_TRY(
+          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, 0, stream.get()));
+      }
+    }
   }
 
   /**
@@ -377,7 +450,7 @@ class hyperloglog_impl {
   {
     CUCO_EXPECTS(other.precision_ == this->precision_,
                  "Cannot merge estimators with different sketch sizes");
-    auto constexpr block_size = 1024;
+    auto constexpr block_size = cuco::detail::default_block_size();
     cuco::hyperloglog_ns::detail::merge<<<1, block_size, 0, stream.get()>>>(other, *this);
   }
 
@@ -623,7 +696,7 @@ class hyperloglog_impl {
   }
 
   /**
-   * @brief Try expanding the shmem partition for a given kernel beyond 48KB if necessary.
+   * @brief Use the default shared-memory budget first, then request extra capacity if available.
    *
    * @tparam Kernel Type of kernel function
    *
@@ -633,22 +706,37 @@ class hyperloglog_impl {
    * @returns True iff kernel configuration is succesful
    */
   template <typename Kernel>
-  [[nodiscard]] __host__ constexpr bool try_reserve_shmem(Kernel kernel, int shmem_bytes) const
+  [[nodiscard]] __host__ bool try_reserve_shmem(Kernel kernel, std::size_t shmem_bytes) const
   {
     int device = -1;
     CUCO_CUDA_TRY(cudaGetDevice(&device));
-    int max_shmem_bytes = 0;
-    CUCO_CUDA_TRY(
-      cudaDeviceGetAttribute(&max_shmem_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    hipFuncAttributes attributes{};
+    CUCO_CUDA_TRY(hipFuncGetAttributes(&attributes, kernel));
+    auto const fits = [&](int limit) {
+      return limit > 0 && attributes.sharedSizeBytes <= static_cast<std::size_t>(limit) &&
+             shmem_bytes <= static_cast<std::size_t>(limit) - attributes.sharedSizeBytes;
+    };
+    int limit = 0;
+    CUCO_CUDA_TRY(hipDeviceGetAttribute(&limit, hipDeviceAttributeMaxSharedMemoryPerBlock, device));
+    if (fits(limit)) { return true; }
 
-    if (shmem_bytes <= max_shmem_bytes) {
-      CUCO_CUDA_TRY(cudaFuncSetAttribute(reinterpret_cast<void const*>(kernel),
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                         shmem_bytes));
-      return true;
-    } else {
+    auto const status = hipDeviceGetAttribute(&limit, hipDeviceAttributeSharedMemPerBlockOptin, device);
+    // Some HIP runtimes do not implement this optional attribute. Consume that error
+    // before returning to the caller's global-memory launch.
+    if (status == hipErrorInvalidValue || status == hipErrorNotSupported) {
+      if (hipPeekAtLastError() == status) { (void)hipGetLastError(); }
       return false;
     }
+    CUCO_CUDA_TRY(status);
+    if (!fits(limit)) { return false; }
+    auto const configured = hipFuncSetAttribute(
+      kernel, hipFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(shmem_bytes));
+    if (configured == hipErrorNotSupported) {
+      if (hipPeekAtLastError() == configured) { (void)hipGetLastError(); }
+      return false;
+    }
+    CUCO_CUDA_TRY(configured);
+    return true;
   }
 
   hasher hash_;                            ///< Hash function used to hash items
