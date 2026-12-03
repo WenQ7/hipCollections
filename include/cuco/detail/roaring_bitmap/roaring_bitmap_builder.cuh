@@ -4,6 +4,7 @@
 
 #include <cuco/detail/roaring_bitmap/util.cuh>
 #include <cuco/detail/utility/cuda.cuh>
+#include <cuco/detail/utils.hpp>
 
 #include <thrust/copy.h>
 #include <thrust/device_vector.h>
