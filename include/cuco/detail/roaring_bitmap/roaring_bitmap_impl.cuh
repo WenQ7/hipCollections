@@ -61,6 +61,20 @@ namespace cub = hipcub;
 
 namespace cuco::experimental::detail {
 
+template <class IsLess>
+__device__ cuda::std::uint32_t lower_bound_index(cuda::std::uint32_t count, IsLess is_less)
+{
+  cuda::std::uint32_t first = 0;
+  while (count != 0) {
+    auto const half = count / 2;
+    auto const mid  = first + half;
+    auto const less = is_less(mid);
+    first = less ? mid + 1 : first;
+    count = less ? count - half - 1 : half;
+  }
+  return first;
+}
+
 // primary template
 template <class T>
 class roaring_bitmap_impl {
@@ -224,15 +238,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     }
 
     // A single comparison per iteration lets lanes advance their own search bounds.
-    cuda::std::uint32_t first = 0;
-    auto count = num_containers;
-    while (count != 0) {
-      auto const half = count / 2;
-      auto const mid  = first + half;
-      auto const less = key_at(mid) < upper;
-      first = less ? mid + 1 : first;
-      count = less ? count - half - 1 : half;
-    }
+    auto const first = lower_bound_index(num_containers, [&](auto i) { return key_at(i) < upper; });
     return first < num_containers && key_at(first) == upper &&
            this->contains_container<Aligned, Table>(lower, first);
   }
@@ -464,6 +470,13 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
       return bucket_type{storage_ref_.buckets()[bucket_key].second}.contains(bucket_value);
     }
 #endif
+    if (right >= bucket_type::binary_search_threshold) {
+      auto const* buckets = storage_ref_.buckets();
+      auto const first =
+        lower_bound_index(right, [&](auto i) { return buckets[i].first < bucket_key; });
+      return first < right && buckets[first].first == bucket_key &&
+             bucket_type{buckets[first].second}.contains(bucket_value);
+    }
     while (left < right) {
       cuda::std::uint32_t mid = left + (right - left) / 2;
       if (storage_ref_.buckets()[mid].first == bucket_key) {
