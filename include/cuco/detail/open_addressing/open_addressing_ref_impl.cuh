@@ -946,13 +946,73 @@ class open_addressing_ref_impl {
     return this->find_impl<true>(group, key);
   }
 
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto find_pair_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey first_key,
+    ProbeKey second_key) const noexcept
+  {
+    auto first =
+      probing_scheme_.template make_iterator<bucket_size>(group, first_key, storage_ref_.extent());
+    auto second =
+      probing_scheme_.template make_iterator<bucket_size>(group, second_key, storage_ref_.extent());
+    auto bits_a = load_packed_find_bucket(*first);
+    auto bits_b = load_packed_find_bucket(*second);
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Keep both first-bucket loads ahead of the dependent probing loops.
+    asm volatile("" : "+v"(bits_a), "+v"(bits_b));
+#endif
+    return cuda::std::pair{find_loaded<true>(group, first_key, first, unpack_find_bucket(bits_a)),
+                           find_loaded<true>(group, second_key, second, unpack_find_bucket(bits_b))};
+  }
+
  private:
+  template <class Index>
+  __device__ cuda::std::uint64_t load_packed_find_bucket(Index index) const noexcept
+  {
+    static_assert(sizeof(bucket_type) == 8 && alignof(value_type) >= 8);
+    cuda::std::uint64_t bits;
+    __builtin_memcpy(&bits, this->get_slot_ptr(index, 0), sizeof(bits));
+    return bits;
+  }
+
+  __device__ bucket_type unpack_find_bucket(cuda::std::uint64_t bits) const noexcept
+  {
+    bucket_type bucket;
+    __builtin_memcpy(&bucket, &bits, sizeof(bits));
+    return bucket;
+  }
+
+  template <bool ReturnPayload, class Index>
+  __device__ bucket_type load_find_bucket(Index index) const noexcept
+  {
+    if constexpr (ReturnPayload) {
+      auto bits = load_packed_find_bucket(index);
+#if defined(__HIP_DEVICE_COMPILE__)
+      // Keep the key and payload in one device load.
+      asm volatile("" : "+v"(bits));
+#endif
+      return unpack_find_bucket(bits);
+    } else {
+      return storage_ref_[index];
+    }
+  }
+
   template <bool ReturnPayload, typename ProbeKey, typename ParentCG>
   [[nodiscard]] __device__ auto find_impl(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey key) const noexcept
   {
-    auto probing_iter =
-      probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
+    auto it = probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
+    return find_loaded<ReturnPayload>(group, key, it, load_find_bucket<ReturnPayload>(*it));
+  }
+
+  template <bool ReturnPayload, typename ProbeKey, typename ParentCG, typename Iterator>
+  [[nodiscard]] __device__ auto find_loaded(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey key,
+    Iterator probing_iter,
+    bucket_type bucket_slots) const noexcept
+  {
     auto const init_idx = *probing_iter;
     auto const miss = [&]() {
       if constexpr (ReturnPayload) {
@@ -963,23 +1023,6 @@ class open_addressing_ref_impl {
     };
 
     while (true) {
-      auto const bucket_slots = [&]() {
-        if constexpr (ReturnPayload) {
-          static_assert(sizeof(bucket_type) == 8 && alignof(value_type) >= 8);
-          cuda::std::uint64_t packed;
-          __builtin_memcpy(&packed, this->get_slot_ptr(*probing_iter, 0), sizeof(packed));
-          // Keep the key and payload in one device load across the key-match calculation.
-#if defined(__HIP_DEVICE_COMPILE__)
-          asm volatile("" : "+v"(packed));
-#endif
-          bucket_type bucket;
-          __builtin_memcpy(&bucket, &packed, sizeof(packed));
-          return bucket;
-        } else {
-          return storage_ref_[*probing_iter];
-        }
-      }();
-
       auto const [state, intra_bucket_index] = [&]() {
         bucket_probing_results result{detail::equal_result::UNEQUAL, -1};
         cuda::static_for<bucket_size>([&] __device__(auto i) {
@@ -1010,6 +1053,7 @@ class open_addressing_ref_impl {
 
       ++probing_iter;
       if (*probing_iter == init_idx) { return miss(); }
+      bucket_slots = load_find_bucket<ReturnPayload>(*probing_iter);
     }
   }
 

@@ -469,6 +469,47 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_if_n(InputIt first,
   }
 }
 
+template <int CGSize,
+          int BlockSize,
+          class InputIt,
+          class StencilIt,
+          class Predicate,
+          class OutputIt,
+          class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void find_paired_if_n(
+  InputIt first,
+  cuco::detail::index_type n,
+  StencilIt stencil,
+  Predicate pred,
+  OutputIt result,
+  Ref ref)
+{
+  auto const block = cooperative_groups::this_thread_block();
+  auto const tile =
+    cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(block);
+  constexpr auto tiles_per_block = BlockSize / CGSize;
+  auto const stride = cuco::detail::grid_stride() / CGSize * 2;
+  auto const block_start = static_cast<cuco::detail::index_type>(blockIdx.x) * tiles_per_block * 2;
+  using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
+  for (auto i = block_start + threadIdx.x / CGSize; i < n; i += stride) {
+    auto const j = i + tiles_per_block;
+    probe_key const a = *(first + i);
+    if (j < n) {
+      probe_key const b = *(first + j);
+      auto const [first_value, second_value] = ref.find_pair_payload(tile, a, b);
+      if (tile.thread_rank() == 0) {
+        *(result + i) = pred(*(stencil + i)) ? first_value : ref.empty_value_sentinel();
+        *(result + j) = pred(*(stencil + j)) ? second_value : ref.empty_value_sentinel();
+      }
+    } else {
+      auto const value = ref.find_payload(tile, a);
+      if (tile.thread_rank() == 0) {
+        *(result + i) = pred(*(stencil + i)) ? value : ref.empty_value_sentinel();
+      }
+    }
+  }
+}
+
 /**
  * @brief Inserts all elements in the range `[first, last)`.
  *

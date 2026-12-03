@@ -1377,6 +1377,16 @@ class operator_impl<
     auto const& ref_ = static_cast<ref_type const&>(*this);
     return ref_.impl_.find_payload(group, key);
   }
+
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ auto find_pair_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey first_key,
+    ProbeKey second_key) const noexcept
+  {
+    auto const& ref = static_cast<ref_type const&>(*this);
+    return ref.impl_.find_pair_payload(group, first_key, second_key);
+  }
 #endif
 };
 
