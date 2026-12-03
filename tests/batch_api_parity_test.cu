@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cuco/bloom_filter.cuh>
+#include <cuco/dynamic_map.cuh>
+#include <cuco/hyperloglog.cuh>
+#include <cuco/roaring_bitmap.cuh>
+#include <cuco/static_multiset.cuh>
+
+#include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
+#include <thrust/iterator/counting_iterator.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
+#include <cstdint>
+#include <initializer_list>
+#include <vector>
+
+namespace {
+
+template <class T>
+thrust::device_vector<T> device_values(std::initializer_list<T> values)
+{
+  return {values.begin(), values.end()};
+}
+
+struct even {
+  __host__ __device__ bool operator()(int value) const { return value % 2 == 0; }
+};
+
+}  // namespace
+
+TEST_CASE("Bloom merge and intersection support owning and reference APIs")
+{
+  auto a    = device_values({1, 2, 3, 4});
+  auto b    = device_values({3, 4, 5, 6});
+  auto keys = device_values({1, 2, 3, 4, 5, 6});
+  thrust::device_vector<std::uint8_t> output(keys.size());
+  cuco::bloom_filter<int> left{cuco::extent<std::size_t>{257}};
+  cuco::bloom_filter<int> right{cuco::extent<std::size_t>{257}};
+  left.add(a.begin(), a.end());
+  right.add(b.begin(), b.end());
+
+  left.intersect_async(right);
+  left.contains(keys.begin(), keys.end(), output.begin());
+  thrust::host_vector<std::uint8_t> got = output;
+  CHECK(got[2]);
+  CHECK(got[3]);
+  CHECK_FALSE(got[0]);
+  CHECK_FALSE(got[4]);
+
+  left.add(a.begin(), a.end());
+  left.ref().merge(right.ref());
+  left.merge(left);
+  left.contains(keys.begin(), keys.end(), output.begin());
+  got = output;
+  CHECK(std::all_of(got.begin(), got.end(), [](auto value) { return value != 0; }));
+
+  cuco::bloom_filter<int> incompatible{cuco::extent<std::size_t>{17}};
+  CHECK_THROWS_AS(left.merge_async(incompatible), cuco::logic_error);
+  CHECK_THROWS_AS(left.ref().intersect(incompatible.ref()), cuco::logic_error);
+}
+
+TEST_CASE("HyperLogLog conditional input matches the same prefiltered input")
+{
+  thrust::host_vector<int> host(200);
+  for (std::size_t i = 0; i < host.size(); ++i) { host[i] = 2 * i; }
+  thrust::device_vector<int> selected = host;
+  auto const items = thrust::counting_iterator<int>{0};
+  cuco::hyperloglog<int> filtered{cuco::sketch_size_kb{16}};
+  cuco::hyperloglog<int> reference{cuco::sketch_size_kb{16}};
+  reference.add(selected.begin(), selected.end());
+  filtered.add_if_async(items, items + 400, items, even{});
+  CHECK(filtered.estimate() == reference.estimate());
+
+  filtered.clear();
+  filtered.ref().add_if_async(items, items + 400, items, even{});
+  CHECK(filtered.estimate() == reference.estimate());
+}
+
+TEST_CASE("Multiset count and retrieve can filter the probes through a stencil")
+{
+  cuco::static_multiset<int> set{cuco::extent<std::size_t>{67}, cuco::empty_key<int>{-1}};
+  auto data = device_values({1, 2, 2, 4, 4, 4});
+  auto keys = device_values({2, 4, 7, 4});
+  auto mask = device_values({0, 1, 0, 2});
+  set.insert(data.begin(), data.end());
+  auto const count = set.count_if(keys.begin(), keys.end(), mask.begin(), even{});
+  REQUIRE(count == 5);
+
+  thrust::device_vector<int> probes(count), matches(count);
+  auto const end = set.retrieve_if(
+    keys.begin(), keys.end(), mask.begin(), even{}, probes.begin(), matches.begin());
+  CHECK(end.first - probes.begin() == 5);
+  CHECK(end.second - matches.begin() == 5);
+  thrust::host_vector<int> output = matches;
+  std::sort(output.begin(), output.end());
+  CHECK((std::vector<int>(output.begin(), output.end()) == std::vector<int>{2, 2, 4, 4, 4}));
+  CHECK(set.count_if(keys.begin(), keys.begin(), mask.begin(), even{}) == 0);
+}
+
+TEST_CASE("Experimental dynamic map preserves keys and values across growth and updates")
+{
+  using pair_type = cuco::pair<int, int>;
+  using extent_type = cuco::extent<std::size_t>;
+  cuco::experimental::dynamic_map<int, int> map{
+    extent_type{32}, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}, cuco::erased_key<int>{-2}};
+  auto keys = device_values({0, 31, 1023, 2047, 3000});
+  thrust::device_vector<std::uint8_t> present(keys.size(), 77);
+  map.contains(keys.begin(), keys.end(), present.begin());
+  thrust::host_vector<std::uint8_t> empty = present;
+  CHECK(std::all_of(empty.begin(), empty.end(), [](auto value) { return value == 0; }));
+  auto const capacity = map.capacity();
+
+  thrust::host_vector<pair_type> host(2048);
+  for (std::size_t i = 0; i < host.size(); ++i) {
+    host[i] = pair_type{static_cast<int>(i), static_cast<int>(i + 5)};
+  }
+  thrust::device_vector<pair_type> input = host;
+  map.insert(input.begin(), input.begin() + 32);
+  map.insert(input.begin() + 32, input.end());
+  CHECK(map.capacity() > capacity);
+  REQUIRE(map.size() == host.size());
+  map.insert(input.begin(), input.begin() + 32);
+  CHECK(map.size() == host.size());
+
+  auto update = device_values({pair_type{31, 99}});
+  map.insert_or_assign(update.begin(), update.end());
+  map.erase_async(keys.begin() + 2, keys.begin() + 3);
+  thrust::device_vector<int> values(keys.size());
+  map.find_async(keys.begin(), keys.end(), values.begin());
+  map.contains(keys.begin(), keys.end(), present.begin());
+  thrust::host_vector<int> actual = values;
+  CHECK((std::vector<int>(actual.begin(), actual.end()) == std::vector<int>{5, 99, -1, 2052, -1}));
+  CHECK(map.size() == host.size() - 1);
+  thrust::device_vector<int> all_keys(host.size()), all_values(host.size());
+  auto const ends = map.retrieve_all(all_keys.begin(), all_values.begin());
+  CHECK(ends.first - all_keys.begin() == host.size() - 1);
+}
+
+TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
+{
+  using key_type = std::uint32_t;
+  using bitmap_type = cuco::experimental::roaring_bitmap<key_type>;
+  std::vector<key_type> keys{1, 7, 9, 0xffffffffu};
+  for (key_type i = 0; i < 5000; ++i) { keys.push_back(65536u + 2u * i); }
+
+  auto const queries = device_values<key_type>({0, 1, 7, 65536, 65537, 75534, 75535, 0xffffffffu});
+  auto const expected = std::vector<std::uint8_t>{0, 1, 1, 1, 0, 1, 0, 1};
+  thrust::device_vector<std::uint8_t> output(queries.size());
+  auto verify = [&](auto const& bitmap) {
+    CHECK(bitmap.size() == keys.size() - 1);
+    bitmap.contains(queries.begin(), queries.end(), output.begin());
+    thrust::host_vector<std::uint8_t> got = output;
+    CHECK(std::vector<std::uint8_t>(got.begin(), got.end()) == expected);
+  };
+
+  keys.push_back(7);
+  thrust::device_vector<key_type> unsorted(keys.begin(), keys.end());
+  auto bitmap = bitmap_type::from_indices(unsorted.begin(), unsorted.end());
+  verify(bitmap);
+  std::vector<cuda::std::byte> bytes(bitmap.size_bytes());
+  REQUIRE(hipMemcpy(bytes.data(), bitmap.data(), bytes.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  auto roundtrip = bitmap_type::from_serialized(bytes.data());
+  verify(roundtrip);
+
+  std::sort(keys.begin(), keys.end());
+  thrust::device_vector<key_type> sorted(keys.begin(), keys.end());
+  verify(bitmap_type::from_sorted_indices(sorted.begin(), sorted.end()));
+  auto const unique = std::unique(keys.begin(), keys.end());
+  thrust::device_vector<key_type> sorted_unique(keys.begin(), unique);
+  verify(bitmap_type::from_sorted_unique_indices(sorted_unique.begin(), sorted_unique.end()));
+
+  auto no_keys = bitmap_type::from_indices(unsorted.begin(), unsorted.begin());
+  CHECK(no_keys.empty());
+  CHECK(no_keys.size_bytes() == 8);
+  no_keys.contains(queries.begin(), queries.end(), output.begin());
+  thrust::host_vector<std::uint8_t> got = output;
+  CHECK(std::all_of(got.begin(), got.end(), [](auto value) { return value == 0; }));
+}

@@ -152,6 +152,14 @@ class hyperloglog {
   template <class InputIt>
   constexpr void add_async(InputIt first, InputIt last, cuda::stream_ref stream = {});
 
+  /** @brief Asynchronously adds items whose corresponding stencil passes the predicate. */
+  template <class InputIt, class StencilIt, class Predicate>
+  constexpr void add_if_async(InputIt first,
+                              InputIt last,
+                              StencilIt stencil,
+                              Predicate pred,
+                              cuda::stream_ref stream = {});
+
   /**
    * @brief Adds to be counted items to the estimator.
    *

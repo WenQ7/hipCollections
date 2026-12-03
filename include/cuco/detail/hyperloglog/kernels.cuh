@@ -143,6 +143,16 @@ CUCO_KERNEL __launch_bounds__(256) void add_gmem(InputIt first, cuco::detail::in
   }
 }
 
+template <class InputIt, class StencilIt, class Predicate, class RefType>
+CUCO_KERNEL __launch_bounds__(256) void add_if_gmem(
+  InputIt first, cuco::detail::index_type size, StencilIt stencil, Predicate pred, RefType ref)
+{
+  auto const stride = cuco::detail::grid_stride();
+  for (auto i = cuco::detail::global_thread_id(); i < size; i += stride) {
+    if (pred(*(stencil + i))) { ref.add(*(first + i)); }
+  }
+}
+
 template <class OtherRefType, class RefType>
 CUCO_KERNEL void merge(OtherRefType other_ref, RefType ref)
 {

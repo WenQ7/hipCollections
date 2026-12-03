@@ -34,6 +34,14 @@
 namespace cuco {
 
 template <class T, cuda::thread_scope Scope, class Hash, class Allocator>
+template <class InputIt, class StencilIt, class Predicate>
+constexpr void hyperloglog<T, Scope, Hash, Allocator>::add_if_async(
+  InputIt first, InputIt last, StencilIt stencil, Predicate pred, cuda::stream_ref stream)
+{
+  ref_.add_if_async(first, last, stencil, pred, stream);
+}
+
+template <class T, cuda::thread_scope Scope, class Hash, class Allocator>
 constexpr hyperloglog<T, Scope, Hash, Allocator>::hyperloglog(cuco::sketch_size_kb sketch_size_kb,
                                                               Hash const& hash,
                                                               Allocator const& alloc,

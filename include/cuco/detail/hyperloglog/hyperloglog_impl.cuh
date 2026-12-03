@@ -269,6 +269,20 @@ class hyperloglog_impl {
     }
   }
 
+  template <class InputIt, class StencilIt, class Predicate>
+  __host__ constexpr void add_if_async(
+    InputIt first, InputIt last, StencilIt stencil, Predicate pred, cuda::stream_ref stream)
+  {
+    auto const size = cuco::detail::distance(first, last);
+    if (size == 0) { return; }
+
+    constexpr int block_size = 256;
+    auto const grid_size =
+      cuco::detail::grid_size(size, 1, cuco::detail::default_stride(), block_size);
+    cuco::hyperloglog_ns::detail::add_if_gmem<<<grid_size, block_size, 0, stream.get()>>>(
+      first, size, stencil, pred, *this);
+  }
+
   /**
    * @brief Adds to be counted items to the estimator.
    *

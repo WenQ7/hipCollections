@@ -32,6 +32,7 @@
 // THE SOFTWARE.
 
 #include <cuco/detail/bitwise_compare.cuh>
+#include <cuco/detail/storage/storage_base.cuh>
 #if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
 #include <cuco/detail/static_multiset/gfx938_retrieve.cuh>
 #include <cuco/detail/storage/counter_storage.cuh>
@@ -41,9 +42,120 @@
 #include <cuco/operator.hpp>
 #include <cuco/static_multiset_ref.cuh>
 
+#include <thrust/copy.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/permutation_iterator.h>
+#include <thrust/system/hip/execution_policy.h>
+
 #include <cstddef>
+#include <memory>
 
 namespace cuco {
+
+namespace detail {
+
+template <class InputIt, class StencilIt, class Predicate, class Allocator, class Operation>
+auto with_selected_multiset_probes(InputIt first,
+                                   InputIt last,
+                                   StencilIt stencil,
+                                   Predicate const& pred,
+                                   Allocator const& allocator,
+                                   cuda::stream_ref stream,
+                                   Operation operation)
+{
+  auto const size = cuco::detail::distance(first, last);
+  if (size == 0) { return operation(first, first); }
+
+  using offset_type = typename cuda::std::iterator_traits<InputIt>::difference_type;
+  using allocator_type = typename std::allocator_traits<Allocator>::template rebind_alloc<offset_type>;
+  using deleter_type   = custom_deleter<std::size_t, allocator_type>;
+  auto alloc           = allocator_type{allocator};
+  auto offsets         = std::unique_ptr<offset_type, deleter_type>{
+    alloc.allocate(size), deleter_type{static_cast<std::size_t>(size), alloc}};
+  auto const start = thrust::counting_iterator<offset_type>{0};
+  auto const end = thrust::copy_if(
+    thrust::hip::par.on(stream.get()), start, start + size, stencil, offsets.get(), pred);
+  auto const selected = thrust::make_permutation_iterator(first, offsets.get());
+  return operation(selected, selected + (end - offsets.get()));
+}
+
+}  // namespace detail
+
+template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
+          class ProbingScheme, class Allocator, class Storage>
+template <class InputIt, class StencilIt, class Predicate>
+typename static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::size_type
+static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::count_if(
+  InputIt first,
+  InputIt last,
+  StencilIt stencil,
+  Predicate const& pred,
+  cuda::stream_ref stream) const
+{
+  return detail::with_selected_multiset_probes(
+    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
+      return this->count(begin, end, stream);
+    });
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
+          class ProbingScheme, class Allocator, class Storage>
+template <class InputIt, class StencilIt, class Predicate, class ProbeEqual, class ProbeHash>
+typename static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::size_type
+static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::count_if(
+  InputIt first,
+  InputIt last,
+  StencilIt stencil,
+  Predicate const& pred,
+  ProbeEqual const& probe_equal,
+  ProbeHash const& probe_hash,
+  cuda::stream_ref stream) const
+{
+  return detail::with_selected_multiset_probes(
+    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
+      return this->count(begin, end, probe_equal, probe_hash, stream);
+    });
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
+          class ProbingScheme, class Allocator, class Storage>
+template <class InputIt, class StencilIt, class Predicate, class OutputProbeIt, class OutputMatchIt>
+std::pair<OutputProbeIt, OutputMatchIt>
+static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::retrieve_if(
+  InputIt first,
+  InputIt last,
+  StencilIt stencil,
+  Predicate const& pred,
+  OutputProbeIt output_probe,
+  OutputMatchIt output_match,
+  cuda::stream_ref stream) const
+{
+  return detail::with_selected_multiset_probes(
+    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
+      return this->retrieve(begin, end, output_probe, output_match, stream);
+    });
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
+          class ProbingScheme, class Allocator, class Storage>
+template <class InputIt, class StencilIt, class Predicate, class ProbeEqual, class ProbeHash, class OutputProbeIt, class OutputMatchIt>
+std::pair<OutputProbeIt, OutputMatchIt>
+static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::retrieve_if(
+  InputIt first,
+  InputIt last,
+  StencilIt stencil,
+  Predicate const& pred,
+  ProbeEqual const& probe_equal,
+  ProbeHash const& probe_hash,
+  OutputProbeIt output_probe,
+  OutputMatchIt output_match,
+  cuda::stream_ref stream) const
+{
+  return detail::with_selected_multiset_probes(
+    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
+      return this->retrieve(begin, end, probe_equal, probe_hash, output_probe, output_match, stream);
+    });
+}
 
 template <class Key,
           class Extent,

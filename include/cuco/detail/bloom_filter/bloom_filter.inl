@@ -44,6 +44,36 @@
 namespace cuco {
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
+__host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::merge(
+  bloom_filter const& other, cuda::stream_ref stream)
+{
+  this->merge_async(other, stream);
+  stream.wait();
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
+__host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::merge_async(
+  bloom_filter const& other, cuda::stream_ref stream)
+{
+  ref_.merge_async(other.ref_, stream);
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
+__host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::intersect(
+  bloom_filter const& other, cuda::stream_ref stream)
+{
+  this->intersect_async(other, stream);
+  stream.wait();
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
+__host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::intersect_async(
+  bloom_filter const& other, cuda::stream_ref stream)
+{
+  ref_.intersect_async(other.ref_, stream);
+}
+
+template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
 __host__ constexpr bloom_filter<Key, Extent, Scope, Policy, Allocator>::bloom_filter(
   Extent num_blocks,
   cuda_thread_scope<Scope>,

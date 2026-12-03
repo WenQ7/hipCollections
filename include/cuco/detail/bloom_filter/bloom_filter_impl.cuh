@@ -60,6 +60,7 @@ namespace cub = hipcub;
 #include <cuda/std/type_traits>
 #include <cuda/stream_ref>
 #include <thrust/iterator/constant_iterator.h>
+#include <thrust/iterator/counting_iterator.h>
 
 #include <hip/hip_cooperative_groups.h>
 
@@ -547,6 +548,28 @@ class bloom_filter_impl {
   }
 
   [[nodiscard]] __host__ __device__ constexpr word_type* data() noexcept { return words_; }
+
+  template <bool Intersect>
+  __host__ constexpr void combine_async(bloom_filter_impl const& other, cuda::stream_ref stream)
+  {
+    CUCO_EXPECTS(num_blocks_ == other.num_blocks_, "Bloom filters must have matching block extents");
+    auto const size = static_cast<size_type>(num_blocks_) * words_per_block;
+    auto* const dst = words_;
+    auto const* src = other.words_;
+    if (size == 0 || dst == src) { return; }
+
+    CUCO_CUDA_TRY(cub::DeviceFor::ForEachN(
+      thrust::counting_iterator<size_type>{0},
+      size,
+      [dst, src] __device__(size_type index) {
+        if constexpr (Intersect) {
+          dst[index] &= src[index];
+        } else {
+          dst[index] |= src[index];
+        }
+      },
+      stream.get()));
+  }
 
   [[nodiscard]] __host__ __device__ constexpr word_type const* data() const noexcept
   {

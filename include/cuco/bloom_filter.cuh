@@ -313,6 +313,25 @@ class bloom_filter {
                                             cuda::stream_ref stream = {}) const noexcept;
 
   /**
+   * @brief Combines filters with a bitwise OR and synchronizes the stream.
+   * @pre Both filters use identical policy settings, including the same hash seed.
+   * @throws cuco::logic_error if the filters have different block counts.
+   */
+  __host__ constexpr void merge(bloom_filter const& other, cuda::stream_ref stream = {});
+
+  /** @brief Asynchronous equivalent of merge. Keep both filters alive until completion. */
+  __host__ constexpr void merge_async(bloom_filter const& other, cuda::stream_ref stream = {});
+
+  /** @brief Intersects the bitmaps with a bitwise AND and synchronizes the stream.
+   * @pre Both filters use identical policy settings, including the same hash seed.
+   * @throws cuco::logic_error if the filters have different block counts.
+   */
+  __host__ constexpr void intersect(bloom_filter const& other, cuda::stream_ref stream = {});
+
+  /** @brief Asynchronous equivalent of intersect. Keep both filters alive until completion. */
+  __host__ constexpr void intersect_async(bloom_filter const& other, cuda::stream_ref stream = {});
+
+  /**
    * @brief Gets a pointer to the underlying filter storage.
    *
    * @return Pointer to the underlying filter storage

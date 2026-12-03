@@ -17,6 +17,14 @@
 namespace cuco {
 
 template <class T, cuda::thread_scope Scope, class Hash>
+template <class InputIt, class StencilIt, class Predicate>
+__host__ constexpr void hyperloglog_ref<T, Scope, Hash>::add_if_async(
+  InputIt first, InputIt last, StencilIt stencil, Predicate pred, cuda::stream_ref stream)
+{
+  impl_.add_if_async(first, last, stencil, pred, stream);
+}
+
+template <class T, cuda::thread_scope Scope, class Hash>
 __host__ __device__ constexpr hyperloglog_ref<T, Scope, Hash>::hyperloglog_ref(
   cuda::std::span<cuda::std::byte> sketch_span, Hash const& hash)
   : impl_{sketch_span, hash}

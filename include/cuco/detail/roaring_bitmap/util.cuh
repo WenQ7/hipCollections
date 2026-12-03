@@ -83,6 +83,8 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
   /// Whether the metadata is valid
   bool valid = false;
 
+  roaring_bitmap_metadata() = default;
+
   /**
    * @brief Constructs metadata from a serialized bitmap
    *
@@ -153,6 +155,12 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
       NV_IF_TARGET(
         NV_IS_HOST,
         CUCO_FAIL("Invalid bitmap format: not implemented");)  // TODO device error handling
+      return;
+    }
+
+    if (num_containers == 0) {
+      size_bytes = static_cast<cuda::std::size_t>(cuda::std::distance(bitmap, buf));
+      valid = true;
       return;
     }
 

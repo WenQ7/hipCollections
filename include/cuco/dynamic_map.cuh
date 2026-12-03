@@ -89,9 +89,7 @@ class dynamic_map {
    * The capacity of the map will automatically increase as the user adds key/value pairs using
    * `insert`.
    *
-   * Capacity increases by a factor of growth_factor each time the size of the map exceeds a
-   * threshold occupancy. The performance of `find` and `contains` gradually decreases each time the
-   * map's capacity grows.
+ * Growth rehashes the stored entries into a larger map.
    *
    * @param initial_capacity The initial number of slots in the map
    * @param empty_key_sentinel The reserved key value for empty slots
@@ -121,7 +119,7 @@ class dynamic_map {
    * @param n The number of key value pairs for which there must be space
    * @param stream Stream used for executing the kernels
    */
-  void reserve(size_type n, cuda::stream_ref stream);
+  void reserve(size_type n, cuda::stream_ref stream = {});
 
   /**
    * @brief Inserts all key/value pairs in the range `[first, last)`.
@@ -137,6 +135,44 @@ class dynamic_map {
    */
   template <typename InputIt>
   void insert(InputIt first, InputIt last, cuda::stream_ref stream = {});
+
+  template <class InputIt>
+  void insert_or_assign(InputIt first, InputIt last, cuda::stream_ref stream = {});
+
+  constexpr dynamic_map(Extent initial_capacity,
+                        empty_key<Key> empty_key_sentinel,
+                        empty_value<T> empty_value_sentinel,
+                        erased_key<Key> erased_key_sentinel,
+                        KeyEqual const& pred = {},
+                        ProbingScheme const& probing_scheme = {},
+                        cuda_thread_scope<Scope> scope = {},
+                        Storage storage = {},
+                        Allocator const& alloc = {},
+                        cuda::stream_ref stream = {});
+
+  template <class InputIt>
+  void erase(InputIt first, InputIt last, cuda::stream_ref stream = {})
+  {
+    map_.erase(first, last, stream);
+  }
+
+  template <class InputIt>
+  void erase_async(InputIt first, InputIt last, cuda::stream_ref stream = {})
+  {
+    map_.erase_async(first, last, stream);
+  }
+
+  template <class InputIt, class OutputIt>
+  void find(InputIt first, InputIt last, OutputIt output, cuda::stream_ref stream = {}) const
+  {
+    map_.find(first, last, output, stream);
+  }
+
+  template <class InputIt, class OutputIt>
+  void find_async(InputIt first, InputIt last, OutputIt output, cuda::stream_ref stream = {}) const
+  {
+    map_.find_async(first, last, output, stream);
+  }
 
   /**
    * @brief Indicates whether the keys in the range `[first, last)` are contained in the map.
@@ -156,16 +192,43 @@ class dynamic_map {
   void contains(InputIt first,
                 InputIt last,
                 OutputIt output_begin,
-                cuda::stream_ref stream = {}) const;
+                cuda::stream_ref stream = {}) const
+  {
+    map_.contains(first, last, output_begin, stream);
+  }
+
+  template <class InputIt, class OutputIt>
+  void contains_async(InputIt first,
+                      InputIt last,
+                      OutputIt output_begin,
+                      cuda::stream_ref stream = {}) const
+  {
+    map_.contains_async(first, last, output_begin, stream);
+  }
+
+  template <class KeyOut, class ValueOut>
+  std::pair<KeyOut, ValueOut> retrieve_all(
+    KeyOut keys, ValueOut values, cuda::stream_ref stream = {}) const
+  {
+    return map_.retrieve_all(keys, values, stream);
+  }
+
+  [[nodiscard]] size_type size(cuda::stream_ref stream = {}) const { return map_.size(stream); }
+  [[nodiscard]] size_type capacity() const noexcept { return map_.capacity(); }
+  [[nodiscard]] float load_factor(cuda::stream_ref stream = {}) const
+  {
+    return static_cast<float>(size(stream)) / capacity();
+  }
+  [[nodiscard]] key_type empty_key_sentinel() const noexcept { return map_.empty_key_sentinel(); }
+  [[nodiscard]] key_type erased_key_sentinel() const noexcept { return map_.erased_key_sentinel(); }
+  [[nodiscard]] mapped_type empty_value_sentinel() const noexcept { return map_.empty_value_sentinel(); }
+  [[nodiscard]] key_equal key_eq() const noexcept { return map_.key_eq(); }
+  [[nodiscard]] auto hash_function() const noexcept { return map_.hash_function(); }
 
  private:
-  size_type size_{};      ///< Number of keys in the map
-  size_type capacity_{};  ///< Maximum number of keys that can be inserted
+  void reserve_for_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
-  std::vector<std::unique_ptr<map_type>> submaps_;  ///< vector of pointers to each submap
-  size_type min_insert_size_{};                     ///< min remaining capacity of submap for insert
-  float max_load_factor_{};                         ///< Maximum load factor
-  Allocator alloc_{};  ///< Allocator passed to submaps to allocate their device storage
+  map_type map_;
 };
 
 }  // namespace experimental
