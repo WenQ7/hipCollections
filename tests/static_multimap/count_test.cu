@@ -26,6 +26,7 @@
 #include <thrust/shuffle.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 using size_type = int32_t;
 
@@ -101,4 +102,20 @@ TEMPLATE_TEST_CASE_SIG(
     num_keys * multiplicity, cuco::empty_key<T>{-1}, cuco::empty_value<T>{-1}};
 
   test_multiplicity_count(map, num_keys);
+}
+
+TEST_CASE("Legacy static_multimap counts occupied slots with duplicate keys")
+{
+  cuco::static_multimap<int, int> map{8192, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}};
+  REQUIRE(map.get_size() == 0);
+
+  constexpr auto count = 513;
+  auto const pairs = thrust::make_transform_iterator(
+    thrust::counting_iterator<int>{0},
+    cuda::proclaim_return_type<cuco::pair<int, int>>(
+      [] __device__(int i) { return cuco::pair<int, int>{i % 7, i}; }));
+  map.insert(pairs, pairs + count);
+
+  REQUIRE(map.get_size() == count);
+  REQUIRE(map.get_load_factor() == static_cast<float>(count) / map.get_capacity());
 }
