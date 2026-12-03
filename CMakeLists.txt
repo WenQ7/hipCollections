@@ -157,6 +157,7 @@ if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
                                             CUCO_GFX938_VECTOR_INIT=1
                                             CUCO_GFX938_PAIRED_FIND=1
                                             CUCO_GFX938_PAIRED_CONTAINS=1
+                                            CUCO_GFX938_PAIRED_COUNT=1
                                             CUCO_GFX938_BLOOM_COVERAGE=1
                                             CUCO_GFX938_MULTIMAP_INSERT=1
                                             CUCO_GFX938_MULTIMAP_RETRIEVE=1

@@ -1263,6 +1263,18 @@ class open_addressing_impl {
     auto const blocks = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
     auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(blocks);
 
+#if defined(CUCO_GFX938_PAIRED_COUNT) && CUCO_GFX938_PAIRED_COUNT
+    if constexpr (requires { Ref::bulk_count_pair_enabled; }) {
+      if constexpr (Ref::bulk_count_pair_enabled) {
+        auto const groups = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+        detail::open_addressing_ns::count_paired<IsOuter, cg_size, block_size>
+          <<<cuco::detail::bulk_grid_limit_gfx938(groups), block_size, 0, stream.get()>>>(
+            first, num_keys, counter.data(), container_ref);
+        return counter.load_to_host(stream);
+      }
+    }
+#endif
+
     detail::open_addressing_ns::count<IsOuter, cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
         first, num_keys, counter.data(), container_ref);
