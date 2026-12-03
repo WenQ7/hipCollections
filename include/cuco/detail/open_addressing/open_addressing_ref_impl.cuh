@@ -1158,7 +1158,7 @@ class open_addressing_ref_impl {
   {
     auto probing_iter =
       probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
-    return count_loaded(group, key, probing_iter, storage_ref_[*probing_iter]);
+    return count_loaded(group, key, probing_iter, nullptr);
   }
 
   template <typename ProbeKey, typename ParentCG>
@@ -1177,17 +1177,25 @@ class open_addressing_ref_impl {
   }
 
  private:
-  template <typename ProbeKey, typename ParentCG, typename ProbeIterator>
+  template <typename ProbeKey, typename ParentCG, typename ProbeIterator, typename FirstBucket>
   [[nodiscard]] __device__ size_type count_loaded(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
     ProbeKey key,
-    ProbeIterator probing_iter,
-    bucket_type bucket_slots) const noexcept
+    ProbeIterator& probing_iter,
+    FirstBucket first_bucket) const noexcept
   {
+    constexpr bool prefetched = !cuda::std::is_same_v<FirstBucket, cuda::std::nullptr_t>;
     auto const init_idx = *probing_iter;
     size_type count     = 0;
 
     while (true) {
+      auto const bucket_slots = [&]() {
+        if constexpr (prefetched) {
+          return first_bucket;
+        } else {
+          return storage_ref_[*probing_iter];
+        }
+      }();
       cuda::std::int32_t equals[bucket_size] = {0};
       bool empty_found                       = false;
 
@@ -1208,7 +1216,7 @@ class open_addressing_ref_impl {
 
       ++probing_iter;
       if (*probing_iter == init_idx) { return count; }
-      bucket_slots = storage_ref_[*probing_iter];
+      if constexpr (prefetched) { first_bucket = storage_ref_[*probing_iter]; }
     }
   }
 
