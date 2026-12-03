@@ -440,7 +440,7 @@ class bloom_filter_impl {
     }
   }
 
-  template <class CG, class InputIt>
+  template <bool SampleExisting = false, class CG, class InputIt>
   __device__ void add(CG group, InputIt first, InputIt last)
   {
     namespace cg = cooperative_groups;
@@ -465,28 +465,31 @@ class bloom_filter_impl {
         this->add(group, insert_element);
       }
     } else if constexpr (num_threads == worker_num_threads) {  // given CG is optimal CG
-      typename policy_type::hash_result_type hash_value{};
-      size_type block_index{};
-
-      auto const group_iters = cuco::detail::int_div_ceil(num_keys, num_threads);
-      for (size_type i = 0; (i / num_threads) < static_cast<size_type>(group_iters); i += num_threads) {
-        if (i + rank < static_cast<size_type>(num_keys)) {
-          typename cuda::std::iterator_traits<InputIt>::value_type const& insert_element{
-            *(first + i + rank)};
-          hash_value  = policy_.hash(insert_element);
-          block_index = policy_.block_index(hash_value, num_blocks_);
+#if defined(__gfx938__)
+      if constexpr (SampleExisting && num_threads == 8) {
+        if (num_keys >= 32 && static_cast<cuda::std::size_t>(num_blocks_) <= (1u << 20)) {
+          // Choose one loop per wave. When few sampled masks are already set, the
+          // preceding loads rarely avoid an atomic OR. Both loops set the same bits.
+          typename cuda::std::iterator_traits<InputIt>::value_type const& key{
+            *(first + num_keys / 2)};
+          auto const hash  = policy_.hash(key);
+          auto const block = policy_.block_index(hash, num_blocks_);
+          auto const mask  = policy_.word_pattern(hash, rank);
+          auto word        = cuda::atomic_ref<word_type, thread_scope>{
+            *(words_ + block * words_per_block + rank)};
+          auto const present =
+            __popcll(__ballot((word.load(cuda::memory_order_relaxed) & mask) == mask));
+          auto const active = __popcll(__ballot(true));
+          if (present * 4 >= active * 3) {
+            add_group<true>(group, first, num_keys);
+          } else {
+            add_group<false>(group, first, num_keys);
+          }
+          return;
         }
-
-        add_group_functor<CG, decltype(hash_value), decltype(block_index), bloom_filter_impl>
-          functor{group,
-                  hash_value,
-                  block_index,
-                  static_cast<size_t>(i),
-                  static_cast<size_t>(num_keys),
-                  static_cast<size_t>(num_threads),
-                  this};
-        cuda::static_for<num_threads>(functor);
       }
+#endif
+      add_group<true>(group, first, num_keys);
     } else {  // subdivide given CG into multiple optimal CGs
       typename policy_type::hash_result_type hash_value;
       size_type block_index;
@@ -520,7 +523,30 @@ class bloom_filter_impl {
     }
   }
 
-  template <class CG, class HashValue, class BlockIndex>
+  template <bool CheckExisting, class CG, class InputIt, class Size>
+  __device__ void add_group(CG group, InputIt first, Size num_keys)
+  {
+    constexpr auto num_threads = tile_size_v<CG>;
+    typename policy_type::hash_result_type hash_value{};
+    size_type block_index{};
+
+    auto const rank        = group.thread_rank();
+    auto const group_iters = cuco::detail::int_div_ceil(num_keys, num_threads);
+    for (size_type i = 0; (i / num_threads) < group_iters; i += num_threads) {
+      if (i + rank < num_keys) {
+        typename cuda::std::iterator_traits<InputIt>::value_type const& key{*(first + i + rank)};
+        hash_value  = policy_.hash(key);
+        block_index = policy_.block_index(hash_value, num_blocks_);
+      }
+
+      for (uint32_t j = 0; (j < num_threads) and (i + j < num_keys); ++j) {
+        this->add_impl<CheckExisting>(
+          group, group.shfl(hash_value, j), group.shfl(block_index, j));
+      }
+    }
+  }
+
+  template <bool CheckExisting = true, class CG, class HashValue, class BlockIndex>
   __device__ void add_impl(CG group, HashValue const& hash_value, BlockIndex block_index)
   {
     constexpr auto num_threads = tile_size_v<CG>;
@@ -535,7 +561,7 @@ class bloom_filter_impl {
       auto const mask = policy_.word_pattern(hash_value, rank);
       if (!should_update_word(atom_word, mask)) { return; }
 #if defined(__gfx938__)
-      if constexpr (!policy_options::conditional_add && words_per_block == 8 &&
+      if constexpr (CheckExisting && !policy_options::conditional_add && words_per_block == 8 &&
                     sizeof(word_type) == 4) {
         // Bloom insertion only sets bits. Skip an atomic OR when it would leave this word unchanged.
         if (static_cast<cuda::std::size_t>(num_blocks_) <= (1u << 20) &&
@@ -587,11 +613,20 @@ class bloom_filter_impl {
 
       auto constexpr block_size = 256;
       auto constexpr group_size = has_configured_layout ? add_optimal_cg_size() : 0;
-      void const* kernel        = reinterpret_cast<void const*>(
-        detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size>);
+      constexpr auto sample_existing =
+#if defined(CUCO_GFX938_BLOOM_SAMPLE_ADD) && CUCO_GFX938_BLOOM_SAMPLE_ADD
+        !has_configured_layout && !policy_options::conditional_add &&
+        !policy_options::fast_l2_add && words_per_block == 8 && sizeof(word_type) == 4;
+#else
+        false;
+#endif
+      void const* kernel = reinterpret_cast<void const*>(
+        detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size,
+                                     sample_existing>);
       auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
 
-      detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size>
+      detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size,
+                                   sample_existing>
         <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
     }
   }
