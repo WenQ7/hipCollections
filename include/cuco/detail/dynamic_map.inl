@@ -195,16 +195,44 @@ void dynamic_map<Key, Value, Scope, Allocator>::insert(
       }
 #endif
 
-      detail::insert<block_size, tile_size, cuco::pair<key_type, mapped_type>>
-        <<<grid_size, block_size, 0, stream>>>(first,
-                                               first + n,
-                                               submap_views_.data().get(),
-                                               submap_mutable_views_.data().get(),
-                                               submap_num_successes_.data().get(),
-                                               submap_idx,
-                                               probe_submaps,
-                                               hash,
-                                               key_equal);
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+      namespace packed = detail::dynamic_gfx938;
+      auto const launched = [&] {
+        if constexpr (packed::supports_packed_probe<Key, Value, Hash, KeyEqual, Scope>) {
+          // One duplicate probe is enough when at most one other submap holds keys.
+          auto other_index = submap_idx;
+          for (std::size_t i = 0; i < probe_submaps; ++i) {
+            if (i != submap_idx && submaps_[i]->get_size() != 0) {
+              if (other_index != submap_idx) { return false; }
+              other_index = i;
+            }
+          }
+          auto& other = *submaps_[other_index];
+          if (packed::supports_extent(other.get_capacity())) {
+            packed::launch_insert(first, n, target.get_device_mutable_view(),
+                                  other.get_device_view(),
+                                  packed::slot_extent{static_cast<std::uint32_t>(
+                                    other.get_capacity())},
+                                  other_index != submap_idx, hash, successes, stream);
+            return true;
+          }
+        }
+        return false;
+      }();
+      if (!launched)
+#endif
+      {
+        detail::insert<block_size, tile_size, cuco::pair<key_type, mapped_type>>
+          <<<grid_size, block_size, 0, stream>>>(first,
+                                                first + n,
+                                                submap_views_.data().get(),
+                                                submap_mutable_views_.data().get(),
+                                                submap_num_successes_.data().get(),
+                                                submap_idx,
+                                                probe_submaps,
+                                                hash,
+                                                key_equal);
+      }
 
       std::size_t h_num_successes;
       CUCO_CUDA_TRY(cudaMemcpyAsync(&h_num_successes,

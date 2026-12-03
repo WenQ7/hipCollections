@@ -232,6 +232,64 @@ inline int packed_grid(std::int64_t n)
   return static_cast<int>(cuda::std::min<std::int64_t>(blocks, max_blocks));
 }
 
+struct precomputed_hash {
+  std::uint32_t value;
+
+  __device__ std::uint32_t operator()(std::int32_t) const noexcept { return value; }
+};
+
+template <bool CheckOther, class InputIt, class TargetView, class OtherView, class Hash, class Counter>
+CUCO_KERNEL __launch_bounds__(block_size) void insert(InputIt first,
+                                                       std::int64_t n,
+                                                       TargetView target,
+                                                       OtherView other,
+                                                       slot_extent other_extent,
+                                                       Hash hash,
+                                                       Counter* counter)
+{
+  auto const tile = cooperative_groups::tiled_partition<probe_width>(
+    cooperative_groups::this_thread_block());
+  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) / probe_width;
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size / probe_width;
+  std::size_t successes = 0;
+
+  for (auto i = start; i < n; i += stride) {
+    slot_value const value = *(first + i);
+    auto const hashed = hash(value.first);
+    if constexpr (CheckOther) {
+      if (probe<probe_width>(
+            tile, other, other_extent, hashed, value.first, other.get_empty_key_sentinel())) {
+        continue;
+      }
+    }
+    auto const inserted =
+      target.insert(tile, value, precomputed_hash{hashed}, cuda::std::equal_to<std::int32_t>{});
+    if (tile.thread_rank() == 0) { successes += inserted; }
+  }
+
+  using reduce = cub::BlockReduce<std::size_t, block_size>;
+  __shared__ typename reduce::TempStorage scratch;
+  auto const total = reduce(scratch).Sum(successes);
+  if (threadIdx.x == 0 && total != 0) {
+    counter->fetch_add(total, cuda::memory_order_relaxed);
+  }
+}
+
+template <class InputIt, class TargetView, class OtherView, class Hash, class Counter>
+void launch_insert(InputIt first, std::int64_t n, TargetView target, OtherView other,
+                   slot_extent other_extent, bool check_other, Hash hash, Counter* counter,
+                   cudaStream_t stream)
+{
+  auto const grid = packed_grid<probe_width>(n);
+  if (check_other) {
+    insert<true><<<grid, block_size, 0, stream>>>(first, n, target, other, other_extent,
+                                                 hash, counter);
+  } else {
+    insert<false><<<grid, block_size, 0, stream>>>(first, n, target, other, other_extent,
+                                                  hash, counter);
+  }
+}
+
 template <bool Erase, bool Contains = false, class InputIt, class OutputIt,
           class View, class Hash, class Counter>
 void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b,

@@ -256,6 +256,9 @@ TEST_CASE("Legacy dynamic map queries tolerate empty submaps before and after li
     auto values = thrust::make_transform_iterator(
       keys, [] __device__(key_type key) { return pair{key, key + 1}; });
     map.insert(values, values + count);
+    auto const duplicate_values = device_values({pair{0, -10}, pair{first_limit, -11}});
+    map.insert(duplicate_values.begin(), duplicate_values.end());
+    REQUIRE(map.get_size() == count);
     map.erase(keys, keys + first_limit);
     REQUIRE(map.get_size() == count - first_limit);
 
