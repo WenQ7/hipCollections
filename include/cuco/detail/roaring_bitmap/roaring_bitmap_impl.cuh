@@ -206,7 +206,9 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     cuda::std::uint32_t offset;
     cuda::std::byte const* offset_ptr =
       storage_ref_.container_offsets() + index * sizeof(cuda::std::uint32_t);
-    if (offsets_aligned_) {
+    if (storage_ref_.metadata().container_offsets == 0) {
+      offset = storage_ref_.metadata().implicit_container_offset(storage_ref_.data(), index);
+    } else if (offsets_aligned_) {
       offset = aligned_load<cuda::std::uint32_t>(offset_ptr);
     } else {
       offset = misaligned_load<cuda::std::uint32_t>(offset_ptr);

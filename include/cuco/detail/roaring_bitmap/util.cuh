@@ -74,7 +74,7 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
   cuda::std::uint32_t run_container_bitmap = 0;
   /// Offset to key cardinality data
   cuda::std::uint32_t key_cards = 0;
-  /// Offset to container offset data
+  /// Offset to container offset data, or zero when the table is omitted
   cuda::std::uint32_t container_offsets = 0;
   /// Number of containers in the bitmap
   cuda::std::int32_t num_containers = 0;
@@ -102,7 +102,6 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
     constexpr cuda::std::int32_t max_containers          = 1 << 16;
     constexpr cuda::std::uint32_t cookie_mask            = 0xFFFF;
     constexpr cuda::std::uint32_t cookie_shift           = 16;
-    constexpr cuda::std::uint32_t bitset_container_bytes = 8192;
 
     cuda::std::byte const* buf = bitmap;
 
@@ -153,12 +152,6 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
     if ((!has_run) || (num_containers >= no_offset_threshold)) {
       container_offsets = cuda::std::distance(bitmap, buf);
       buf += num_containers * sizeof(cuda::std::uint32_t);
-    } else {
-      valid = false;
-      NV_IF_TARGET(
-        NV_IS_HOST,
-        CUCO_FAIL("Invalid bitmap format: not implemented");)  // TODO device error handling
-      return;
     }
 
     if (num_containers == 0) {
@@ -184,23 +177,41 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
       num_keys += card;
     }
 
-    // find end of roaring bitmap (re-use card from last container)
-    cuda::std::byte const* end =
-      bitmap + misaligned_load<cuda::std::uint32_t>(
-                 bitmap + container_offsets + (num_containers - 1) * sizeof(cuda::std::uint32_t));
-    if (has_run and check_bit(bitmap + run_container_bitmap, num_containers - 1)) {
-      cuda::std::uint16_t const num_runs = misaligned_load<cuda::std::uint16_t>(end);
-      end += sizeof(cuda::std::uint16_t) + num_runs * 2 * sizeof(cuda::std::uint16_t);
-    } else {
-      if (card <= max_array_container_card) {
-        end += card * sizeof(cuda::std::uint16_t);
-      } else {
-        end += bitset_container_bytes;  // fixed size bitset container
-      }
-    }
-
-    size_bytes = static_cast<cuda::std::size_t>(cuda::std::distance(bitmap, end));
+    // The loop above leaves the cardinality of the last container in card.
+    auto const last = static_cast<cuda::std::uint32_t>(num_containers - 1);
+    auto const offset =
+      container_offsets != 0
+        ? misaligned_load<cuda::std::uint32_t>(bitmap + container_offsets + last * 4)
+        : implicit_container_offset(bitmap, last);
+    size_bytes =
+      static_cast<cuda::std::size_t>(offset) + encoded_container_size(bitmap, last, offset, card);
     valid      = true;
+  }
+
+  [[nodiscard]] __host__ __device__ cuda::std::uint32_t implicit_container_offset(
+    cuda::std::byte const* bitmap, cuda::std::uint32_t index) const
+  {
+    // Portable bitmaps can omit the table when they have fewer than four containers.
+    auto offset = key_cards + static_cast<cuda::std::uint32_t>(num_containers) * 4;
+    for (cuda::std::uint32_t i = 0; i < index; ++i) {
+      auto const card = 1u + misaligned_load<cuda::std::uint16_t>(bitmap + key_cards + i * 4 + 2);
+      offset += encoded_container_size(bitmap, i, offset, card);
+    }
+    return offset;
+  }
+
+ private:
+  [[nodiscard]] __host__ __device__ cuda::std::uint32_t encoded_container_size(
+    cuda::std::byte const* bitmap,
+    cuda::std::uint32_t index,
+    cuda::std::uint32_t offset,
+    cuda::std::uint32_t cardinality) const
+  {
+    if (has_run && check_bit(bitmap + run_container_bitmap, index)) {
+      auto const runs = misaligned_load<cuda::std::uint16_t>(bitmap + offset);
+      return 2u + 4u * runs;
+    }
+    return cardinality <= max_array_container_card ? cardinality * 2u : 8192u;
   }
 };
 

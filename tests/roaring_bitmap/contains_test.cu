@@ -150,51 +150,57 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
   constexpr std::array<std::pair<uint16_t, uint16_t>, 12> runs{
     {{0, 0}, {2, 1}, {11, 0}, {40, 5}, {255, 7}, {812, 4},
      {2048, 0}, {4095, 4}, {8192, 5}, {12288, 0}, {35000, 81}, {65530, 5}}};
-  std::vector<byte> bytes;
-  auto append = [&](uint32_t value, unsigned width) {
-    for (unsigned i = 0; i < width; ++i) {
-      bytes.push_back(static_cast<byte>(value & 255));
-      value >>= 8;
+  for (size_t count = 1; count <= keys.size(); ++count) {
+    CAPTURE(count);
+    std::vector<byte> bytes;
+    auto append = [&](uint32_t value, unsigned width) {
+      for (unsigned i = 0; i < width; ++i) {
+        bytes.push_back(static_cast<byte>(value & 255));
+        value >>= 8;
+      }
+    };
+    append(12347u | (static_cast<uint32_t>(count - 1) << 16), 4);
+    append((1u << count) - 1u, 1);
+    for (size_t i = 0; i < count; ++i) {
+      uint16_t cardinality = 0;
+      for (size_t j = 0; j < run_counts[i]; ++j) {
+        cardinality += runs[j].second + 1;
+      }
+      append(keys[i], 2);
+      append(cardinality - 1, 2);
     }
-  };
-  append(12347u | (3u << 16), 4);
-  append(0xf, 1);
-  for (size_t i = 0; i < keys.size(); ++i) {
-    uint16_t cardinality = 0;
-    for (size_t j = 0; j < run_counts[i]; ++j) {
-      cardinality += runs[j].second + 1;
+    if (count == keys.size()) {
+      auto offset = static_cast<uint32_t>(bytes.size() + count * sizeof(uint32_t));
+      for (auto runs_in_container : run_counts) {
+        append(offset, 4);
+        offset += 2 + 4 * runs_in_container;
+      }
     }
-    append(keys[i], 2);
-    append(cardinality - 1, 2);
-  }
-  auto offset = static_cast<uint32_t>(bytes.size() + keys.size() * sizeof(uint32_t));
-  for (auto count : run_counts) {
-    append(offset, 4);
-    offset += 2 + 4 * count;
-  }
-  for (auto count : run_counts) {
-    append(count, 2);
-    for (size_t j = 0; j < count; ++j) {
-      append(runs[j].first, 2);
-      append(runs[j].second, 2);
+    for (size_t i = 0; i < count; ++i) {
+      append(run_counts[i], 2);
+      for (size_t j = 0; j < run_counts[i]; ++j) {
+        append(runs[j].first, 2);
+        append(runs[j].second, 2);
+      }
     }
-  }
 
-  std::vector<uint32_t> queries;
-  std::vector<bool> expected;
-  for (size_t i = 0; i < keys.size(); ++i) {
-    for (uint32_t lower = 0; lower < (1u << 16); ++lower) {
-      queries.push_back((uint32_t{keys[i]} << 16) | lower);
-      expected.push_back(std::any_of(runs.begin(), runs.begin() + run_counts[i], [&](auto run) {
-        return lower >= run.first && lower - run.first <= run.second;
-      }));
+    std::vector<uint32_t> queries;
+    std::vector<bool> expected;
+    for (size_t i = 0; i < count; ++i) {
+      for (uint32_t lower = 0; lower < (1u << 16); ++lower) {
+        queries.push_back((uint32_t{keys[i]} << 16) | lower);
+        expected.push_back(std::any_of(runs.begin(), runs.begin() + run_counts[i], [&](auto run) {
+          return lower >= run.first && lower - run.first <= run.second;
+        }));
+      }
     }
-  }
 
-  cuco::experimental::roaring_bitmap<uint32_t> bitmap{bytes.data()};
-  thrust::device_vector<uint32_t> keys_device(queries.begin(), queries.end());
-  thrust::device_vector<bool> result(queries.size());
-  bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
-  thrust::host_vector<bool> actual = result;
-  REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+    cuco::experimental::roaring_bitmap<uint32_t> bitmap{bytes.data()};
+    REQUIRE(bitmap.size_bytes() == bytes.size());
+    thrust::device_vector<uint32_t> keys_device(queries.begin(), queries.end());
+    thrust::device_vector<bool> result(queries.size());
+    bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
+    thrust::host_vector<bool> actual = result;
+    REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+  }
 }
