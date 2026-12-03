@@ -861,6 +861,25 @@ class open_addressing_impl {
   template <typename OutputIt>
   [[nodiscard]] OutputIt retrieve_all(OutputIt output_begin, cuda::stream_ref stream) const
   {
+#if defined(CUCO_GFX938_RETRIEVE_ALL) && CUCO_GFX938_RETRIEVE_ALL
+    constexpr int block_size = 256;
+    auto const capacity = this->capacity();
+    if (capacity == 0) { return output_begin; }
+
+    auto counter =
+      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator()};
+    counter.reset(stream);
+    auto const load =
+      detail::open_addressing_ns::get_slot<has_payload, storage_ref_type>{this->storage_ref()};
+    auto const is_filled = detail::open_addressing_ns::slot_is_filled<has_payload, key_type>{
+      this->empty_key_sentinel(), this->erased_key_sentinel()};
+    auto const grid_size =
+      cuco::detail::bulk_grid_limit_gfx938(cuco::detail::grid_size(capacity, 1, 2, block_size));
+    detail::open_addressing_ns::compact_slots<block_size>
+      <<<grid_size, block_size, 0, stream.get()>>>(
+        capacity, load, is_filled, output_begin, counter.data());
+    return output_begin + counter.load_to_host(stream);
+#else
     using temp_allocator_type =
       typename std::allocator_traits<allocator_type>::template rebind_alloc<char>;
 
@@ -918,6 +937,7 @@ class open_addressing_impl {
       temp_allocator, reinterpret_cast<char*>(d_num_out), sizeof(size_type));
 
     return output_begin + h_num_out;
+#endif
   }
 
   /**
