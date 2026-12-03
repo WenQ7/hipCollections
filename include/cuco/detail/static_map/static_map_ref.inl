@@ -556,7 +556,13 @@ class operator_impl<
           return;
         }
         if (eq_res == detail::equal_result::AVAILABLE) {
-          if (attempt_insert_or_assign(slot_ptr, val)) { return; }
+          auto const existing = ref_.impl_.match_before_reuse(key, slot_content);
+          if (existing != ref_.impl_.end()) {
+            cuda::atomic_ref<mapped_type, Scope>{existing->second}.store(
+              val.second, cuda::memory_order_relaxed);
+            return;
+          }
+          if (attempt_insert_or_assign(slot_ptr, slot_content, val)) { return; }
         }
       }
       ++probing_iter;
@@ -623,8 +629,20 @@ class operator_impl<
       auto const group_contains_available = group.ballot(state == detail::equal_result::AVAILABLE);
       if (group_contains_available) {
         auto const src_lane = __FFS((lane_mask)group_contains_available) - 1;
+        auto const existing =
+          ref_.impl_.match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index);
+        if (existing != ref_.impl_.end()) {
+          if (group.thread_rank() == 0) {
+            cuda::atomic_ref<mapped_type, Scope>{existing->second}.store(
+              val.second, cuda::memory_order_relaxed);
+          }
+          group.sync();
+          return;
+        }
         auto const status =
-          (static_cast<int>(group.thread_rank()) == src_lane) ? attempt_insert_or_assign(slot_ptr, val) : false;
+          (group.thread_rank() == src_lane)
+            ? attempt_insert_or_assign(slot_ptr, bucket_slots[intra_bucket_index], val)
+            : false;
 
         // Exit if inserted or assigned
         if (group.shfl(static_cast<uint32_t>(status), src_lane)) { return; }
@@ -651,16 +669,21 @@ class operator_impl<
    * @return Returns `true` if the given `value` is inserted or `value` has a match in the map.
    */
   template <typename Value>
-  __device__ constexpr bool attempt_insert_or_assign(value_type* slot, Value value) noexcept
+  __device__ bool attempt_insert_or_assign(value_type* slot,
+                                           value_type const& observed,
+                                           Value value) noexcept
   {
     auto& ref = static_cast<ref_type&>(*this);
+    auto const expected = ref.impl_.can_reuse_erased() && ref.impl_.is_erased(observed)
+                            ? observed
+                            : ref.impl_.empty_slot_sentinel();
     if constexpr (cuda::std::is_same_v<Value, value_type> && cuco::detail::is_packable<value_type>()) {
       // Publish a new key and its payload together. An existing key only needs a payload store.
-      auto const result = ref.impl_.packed_cas(slot, ref.impl_.empty_slot_sentinel(), value);
+      auto const result = ref.impl_.packed_cas(slot, expected, value);
       if (result == insert_result::SUCCESS) { return true; }
       if (result != insert_result::DUPLICATE) { return false; }
     } else {
-      auto expected_key = ref.impl_.empty_slot_sentinel().first;
+      auto expected_key = expected.first;
       cuda::atomic_ref<key_type, Scope> key_ref(slot->first);
       auto const inserted = key_ref.compare_exchange_strong(
         expected_key, static_cast<key_type>(value.first), cuda::memory_order_relaxed);
@@ -936,6 +959,14 @@ class operator_impl<
           return false;
         }
         if (eq_res == detail::equal_result::AVAILABLE) {
+          auto const existing = ref_.impl_.match_before_reuse(key, slot_content);
+          if (existing != ref_.impl_.end()) {
+            if constexpr (wait_for_payload) {
+              ref_.impl_.wait_for_payload(existing->second, empty_value);
+            }
+            op(cuda::atomic_ref<T, Scope>{existing->second}, val.second);
+            return false;
+          }
           switch (ref_.template attempt_insert_or_apply<UseDirectApply>(
             slot_ptr, slot_content, val, op)) {
             case insert_result::SUCCESS: return true;
@@ -1029,6 +1060,17 @@ class operator_impl<
       auto const group_contains_available = group.ballot(state == detail::equal_result::AVAILABLE);
       if (group_contains_available) {
         auto const src_lane = cuco::detail::__FFS((lane_mask)group_contains_available) - 1;
+        auto const existing =
+          ref_.impl_.match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index);
+        if (existing != ref_.impl_.end()) {
+          if (group.thread_rank() == 0) {
+            if constexpr (wait_for_payload) {
+              ref_.impl_.wait_for_payload(existing->second, empty_value);
+            }
+            op(cuda::atomic_ref<T, Scope>{existing->second}, val.second);
+          }
+          return false;
+        }
         auto const status   = [&, target_idx = intra_bucket_index]() {
           if (group.thread_rank() != static_cast<unsigned int>(src_lane)) { return insert_result::CONTINUE; }
           return ref_.template attempt_insert_or_apply<UseDirectApply>(

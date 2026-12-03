@@ -5,6 +5,8 @@
 #include <cuco/hyperloglog.cuh>
 #include <cuco/roaring_bitmap.cuh>
 #include <cuco/static_multiset.cuh>
+#include <cuco/static_set.cuh>
+#include <cuco/utility/reduction_functors.cuh>
 
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
@@ -36,6 +38,10 @@ thrust::device_vector<T> device_values(std::initializer_list<T> values)
 {
   return {values.begin(), values.end()};
 }
+
+struct same_bucket {
+  __host__ __device__ std::uint32_t operator()(int) const { return 0; }
+};
 
 struct even {
   __host__ __device__ bool operator()(int value) const { return value % 2 == 0; }
@@ -110,6 +116,58 @@ TEST_CASE("Multiset count and retrieve can filter the probes through a stencil")
   std::sort(output.begin(), output.end());
   CHECK((std::vector<int>(output.begin(), output.end()) == std::vector<int>{2, 2, 4, 4, 4}));
   CHECK(set.count_if(keys.begin(), keys.begin(), mask.begin(), even{}) == 0);
+}
+
+TEST_CASE("Static map and set check for existing keys before reusing an erased slot")
+{
+  auto check = [](auto width) {
+    using probe = cuco::linear_probing<decltype(width)::value, same_bucket>;
+    using set_type = cuco::static_set<int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                                      cuda::std::equal_to<int>, probe>;
+    using map_type = cuco::static_map<int, int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                                      cuda::std::equal_to<int>, probe>;
+    using pair = cuco::pair<int, int>;
+    set_type set{64, cuco::empty_key<int>{-1}, cuco::erased_key<int>{-2}};
+    map_type map{64, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}, cuco::erased_key<int>{-2}};
+    auto const keys = thrust::make_counting_iterator(0);
+    auto const pairs = thrust::make_transform_iterator(
+      keys, [] __device__(int key) { return pair{key, key + 1}; });
+    REQUIRE(set.insert(keys, keys + 4) == 4);
+    REQUIRE(map.insert(pairs, pairs + 4) == 4);
+    REQUIRE(set.insert(keys + 4, keys + 5) == 1);
+    REQUIRE(map.insert(pairs + 4, pairs + 5) == 1);
+    set.erase(keys, keys + 1);
+    map.erase(keys, keys + 1);
+
+    CHECK(set.insert(keys + 4, keys + 5) == 0);
+    CHECK(map.insert(pairs + 4, pairs + 5) == 0);
+    thrust::device_vector<int> result(1);
+    thrust::device_vector<bool> inserted(1);
+    set.insert_and_find(keys + 4, keys + 5, result.begin(), inserted.begin());
+    CHECK_FALSE(static_cast<bool>(inserted.front()));
+    CHECK(static_cast<int>(result.front()) == 4);
+    map.insert_and_find(pairs + 4, pairs + 5, result.begin(), inserted.begin());
+    CHECK_FALSE(static_cast<bool>(inserted.front()));
+    CHECK(static_cast<int>(result.front()) == 5);
+    CHECK(set.size() == 4);
+    CHECK(map.size() == 4);
+
+    auto const update = device_values({pair{4, 30}});
+    map.insert_or_assign(update.begin(), update.end());
+    map.insert_or_apply(pairs + 4, pairs + 5, cuco::reduce::plus{});
+    map.find(keys + 4, keys + 5, result.begin());
+    CHECK(static_cast<int>(result.front()) == 35);
+    CHECK(map.size() == 4);
+
+    CHECK(set.insert(keys + 5, keys + 6) == 1);
+    map.insert_or_assign(pairs + 5, pairs + 6);
+    map.find(keys + 5, keys + 6, result.begin());
+    CHECK(static_cast<int>(result.front()) == 6);
+    CHECK(set.size() == 5);
+    CHECK(map.size() == 5);
+  };
+  check(cuda::std::integral_constant<int, 1>{});
+  check(cuda::std::integral_constant<int, 4>{});
 }
 
 TEST_CASE("Dynamic map preserves keys and values across growth and updates")
