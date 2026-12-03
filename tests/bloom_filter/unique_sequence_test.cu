@@ -53,10 +53,27 @@
 using size_type = int32_t;
 
 #if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+TEST_CASE("One incomplete Bloom group prevents a uniform bulk result")
+{
+  constexpr std::uint32_t groups = 513;
+  thrust::device_vector<std::uint8_t> flags(3 + groups * 2, 0);
+  for (unsigned i = 0; i < groups; ++i) { flags[3 + 2 * i] = 1; }
+  auto uniform = [&] {
+    cuco::detail::bloom_filter_ns::finish_uniform_coverage<<<1, 256>>>(
+      thrust::raw_pointer_cast(flags.data()), groups);
+    return static_cast<bool>(flags[0]);
+  };
+  REQUIRE(uniform());
+  REQUIRE(static_cast<bool>(flags[1]));
+  flags[3 + 2 * (groups - 1)] = 0;
+  REQUIRE_FALSE(uniform());
+  REQUIRE(static_cast<bool>(flags[2]));
+}
+
 TEST_CASE("Bloom block coverage includes exactly the reachable fingerprint bits")
 {
   using cuco::detail::bloom_filter_ns::reachable_word_mask;
-  for (unsigned int fixed_bits = 22; fixed_bits <= 26; ++fixed_bits) {
+  for (unsigned int fixed_bits = 20; fixed_bits <= 26; ++fixed_bits) {
     auto const index_mask = (std::uint64_t{1} << fixed_bits) - 1;
     for (std::uint32_t sample = 0; sample < 64; ++sample) {
       auto const block = static_cast<std::uint32_t>((sample * 2654435761u) & index_mask);

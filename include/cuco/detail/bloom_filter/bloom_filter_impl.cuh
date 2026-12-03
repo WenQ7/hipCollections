@@ -580,6 +580,17 @@ class bloom_filter_impl {
 
 #if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
   template <class ProbeKey, class Output>
+  [[nodiscard]] __device__ bool contains_with_group_coverage(ProbeKey const& key, Output groups) const
+  {
+    auto const hash = policy_.hash(key);
+    auto const block = policy_.block_index(hash, num_blocks_);
+    auto const group = block / 256;
+    if (groups[2 * group]) { return true; }
+    if (groups[2 * group + 1]) { return false; }
+    return contains_hash(hash, block);
+  }
+
+  template <class ProbeKey, class Output>
   [[nodiscard]] __device__ bool contains_with_coverage(ProbeKey const& key,
                                                        Output flags,
                                                        bool covered_result) const
@@ -832,7 +843,7 @@ class bloom_filter_impl {
     auto const count = static_cast<std::uint64_t>(num_blocks_);
     auto const n     = cuco::detail::distance(first, last);
     // Amortize one pass over the filter and the output suffix over at least 64 queries per block.
-    if (count < (1u << 22) || count > (1u << 26) || !cuda::std::has_single_bit(count) ||
+    if (count < (1u << 20) || count > (1u << 26) || !cuda::std::has_single_bit(count) ||
         n < static_cast<std::int64_t>(count * 64) || policy_.pattern_bits() != words_per_block) {
       return false;
     }
@@ -849,6 +860,24 @@ class bloom_filter_impl {
 
     // On the caller's stream, write coverage into the output suffix, use it to probe the
     // prefix, then replace every temporary flag with its actual query result.
+    if (count < (1u << 22)) {
+      auto const blocks = static_cast<std::uint32_t>(count);
+      auto const groups = (blocks + 255) / 256;
+      auto const prefix = n - static_cast<std::int64_t>(groups) * 2 - 3;
+      auto* flags = out + prefix;
+      bloom_filter_ns::summarize_uniform_groups<<<groups, 256, 0, stream.get()>>>(
+        words_, blocks, cuda::std::countr_zero(count), flags);
+      bloom_filter_ns::finish_uniform_coverage<<<1, 256, 0, stream.get()>>>(flags, groups);
+      constexpr auto threads = cuco::detail::default_block_size();
+      auto const grid = cuco::detail::bulk_grid_limit_gfx938(
+        cuco::detail::grid_size(prefix, 1, cuco::detail::default_stride(), threads));
+      bloom_filter_ns::write_covered_result<<<grid, threads, 0, stream.get()>>>(first, out, prefix, flags, *this);
+      bloom_filter_ns::probe_nonuniform<threads><<<grid, threads, 0, stream.get()>>>(
+        first, prefix, out, flags, *this);
+      contains_if_async(first + prefix, last, thrust::constant_iterator<bool>{true},
+                        cuda::std::identity{}, flags, stream);
+      return true;
+    }
     auto const prefix     = n - static_cast<std::int64_t>(count) - 2;
     auto* flags           = out + prefix;
     auto const num_blocks = static_cast<std::uint32_t>(count);

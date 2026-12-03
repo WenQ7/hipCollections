@@ -447,12 +447,17 @@ class bloom_filter {
 
  private:
 #if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  static constexpr std::uint64_t coverage_admission(std::uint64_t blocks) noexcept
+  {
+    return blocks * (blocks < (1u << 22) ? 768 : 224);
+  }
+
   // A scheduling hint only. Direct writes and duplicate keys cannot affect membership decisions.
   void note_bulk_insert(std::uint64_t n) noexcept
   {
     auto const blocks = static_cast<std::uint64_t>(ref_.block_extent());
-    if (blocks < (1u << 22) || blocks > (1u << 26)) { return; }
-    auto const limit = blocks * 224;
+    if (blocks < (1u << 20) || blocks > (1u << 26)) { return; }
+    auto const limit = coverage_admission(blocks);
     auto hint = cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>{submitted_keys_};
     auto old = hint.load(cuda::memory_order_relaxed);
     while (old < limit) {
