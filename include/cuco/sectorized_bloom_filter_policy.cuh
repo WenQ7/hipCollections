@@ -13,6 +13,24 @@
 namespace cuco::experimental {
 
 /**
+ * @brief Independent insert and lookup layouts for a sectorized Bloom filter.
+ *
+ * The thread count is the number of lanes that cooperate on a key. Each lane processes
+ * the given number of contiguous words per step. Both products must divide the block's
+ * word count, so a layout may cover the block over several steps.
+ */
+template <std::uint32_t AddThreads,
+          std::uint32_t AddWordsPerThread,
+          std::uint32_t ContainsThreads,
+          std::uint32_t ContainsWordsPerThread>
+struct sectorized_bloom_layout {
+  static constexpr auto add_threads               = AddThreads;
+  static constexpr auto add_words_per_thread      = AddWordsPerThread;
+  static constexpr auto contains_threads          = ContainsThreads;
+  static constexpr auto contains_words_per_thread = ContainsWordsPerThread;
+};
+
+/**
  * @brief Sectorized Bloom fingerprint policy with 32- or 64-bit words.
  *
  * @tparam Key Default hasher's input type.
@@ -24,6 +42,7 @@ namespace cuco::experimental {
  * fingerprint, so inserts and lookups must use the same setting.
  * @tparam ConditionalAdd Skip atomic OR when all fingerprint bits are already set.
  * @tparam EarlyExitContains Stop each lookup lane after its first missing fingerprint word.
+ * @tparam Layout A sectorized_bloom_layout, or void to use the library's default scheduling.
  */
 template <class Key,
           class Hash = cuco::xxhash_64<Key>,
@@ -32,11 +51,19 @@ template <class Key,
           std::uint32_t PatternBits = WordsPerBlock,
           bool FastL2Add = false,
           bool ConditionalAdd = false,
-          bool EarlyExitContains = false>
+          bool EarlyExitContains = false,
+          class Layout = void>
 class sectorized_bloom_filter_policy {
+  static constexpr bool valid_layout(std::uint32_t lanes, std::uint32_t words)
+  {
+    return lanes != 0 && lanes <= WordsPerBlock && words != 0 && words <= WordsPerBlock &&
+           WordsPerBlock % (lanes * words) == 0;
+  }
+
  public:
   using word_type        = cuda::std::conditional_t<WordBytes == 4, unsigned int, unsigned long long>;
   using hash_result_type = std::uint64_t;
+  using layout_type      = Layout;
 
   static constexpr auto words_per_block      = WordsPerBlock;
   static constexpr bool fast_l2_add          = FastL2Add && WordBytes * WordsPerBlock >= 32;
@@ -49,6 +76,16 @@ class sectorized_bloom_filter_policy {
                 "The number of Bloom words per block must be a power of two up to 32");
   static_assert(PatternBits >= WordsPerBlock && PatternBits <= 64,
                 "The number of fingerprint bits must be between the word count and 64");
+  static_assert(
+    [] {
+      if constexpr (cuda::std::is_void_v<Layout>) {
+        return true;
+      } else {
+        return valid_layout(Layout::add_threads, Layout::add_words_per_thread) &&
+               valid_layout(Layout::contains_threads, Layout::contains_words_per_thread);
+      }
+    }(),
+    "Each Bloom layout's threads times words per step must evenly divide the block's word count");
 
   __host__ __device__ constexpr sectorized_bloom_filter_policy() = default;
   __host__ __device__ explicit constexpr sectorized_bloom_filter_policy(Hash hash) : hash_{hash} {}

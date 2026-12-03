@@ -274,6 +274,16 @@ struct contains_functor {
 };
 
 template <class Policy, class = void>
+struct bloom_filter_policy_layout {
+  using type = void;
+};
+
+template <class Policy>
+struct bloom_filter_policy_layout<Policy, cuda::std::void_t<typename Policy::layout_type>> {
+  using type = typename Policy::layout_type;
+};
+
+template <class Policy, class = void>
 struct bloom_filter_policy_options {
   static constexpr bool conditional_add     = false;
   static constexpr bool fast_l2_add         = false;
@@ -299,9 +309,11 @@ class bloom_filter_impl {
   using size_type   = typename extent_type::value_type;
   using policy_type = Policy;
   using word_type   = typename policy_type::word_type;
+  using layout_type = typename bloom_filter_policy_layout<Policy>::type;
 
   static constexpr auto thread_scope    = Scope;
   static constexpr auto words_per_block = policy_type::words_per_block;
+  static constexpr bool has_configured_layout = !cuda::std::is_void_v<layout_type>;
 
   __host__ __device__ static constexpr size_t max_vec_bytes() noexcept
   {
@@ -391,14 +403,18 @@ class bloom_filter_impl {
   template <class HashValue, class BlockIndex>
   __device__ void add_impl(HashValue const& hash_value, BlockIndex block_index)
   {
+    if constexpr (has_configured_layout) {
+      add_in_layout<1>(hash_value, block_index, 0);
+    } else {
 #pragma unroll words_per_block
-    for (uint32_t i = 0; i < words_per_block; ++i) {
-      auto const word = policy_.word_pattern(hash_value, i);
-      if (word != 0) {
-        auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
-          *(words_ + (block_index * words_per_block + i))};
-        if (should_update_word(atom_word, word)) {
-          atom_word.fetch_or(word, cuda::memory_order_relaxed);
+      for (uint32_t i = 0; i < words_per_block; ++i) {
+        auto const word = policy_.word_pattern(hash_value, i);
+        if (word != 0) {
+          auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
+            *(words_ + (block_index * words_per_block + i))};
+          if (should_update_word(atom_word, word)) {
+            atom_word.fetch_or(word, cuda::memory_order_relaxed);
+          }
         }
       }
     }
@@ -413,7 +429,10 @@ class bloom_filter_impl {
       (num_threads < optimal_num_threads) ? num_threads : optimal_num_threads;
 
     // If single thread is optimal, use scalar add
-    if constexpr (worker_num_threads == 1) {
+    if constexpr (has_configured_layout) {
+      auto const hash_value = policy_.hash(key);
+      this->add_impl(group, hash_value, policy_.block_index(hash_value, num_blocks_));
+    } else if constexpr (worker_num_threads == 1) {
       this->add(key);
     } else {
       auto const hash_value = policy_.hash(key);
@@ -443,11 +462,11 @@ class bloom_filter_impl {
       for (auto i = rank; i < num_keys; i += num_threads) {
         typename cuda::std::iterator_traits<InputIt>::value_type const& insert_element{
           *(first + i)};
-        this->add(insert_element);
+        this->add(group, insert_element);
       }
     } else if constexpr (num_threads == worker_num_threads) {  // given CG is optimal CG
-      typename policy_type::hash_result_type hash_value;
-      size_type block_index;
+      typename policy_type::hash_result_type hash_value{};
+      size_type block_index{};
 
       auto const group_iters = cuco::detail::int_div_ceil(num_keys, num_threads);
       for (size_type i = 0; (i / num_threads) < static_cast<size_type>(group_iters); i += num_threads) {
@@ -508,7 +527,9 @@ class bloom_filter_impl {
 
     auto const rank = group.thread_rank();
 
-    if constexpr (num_threads == words_per_block) {
+    if constexpr (has_configured_layout) {
+      add_in_layout<num_threads>(hash_value, block_index, rank);
+    } else if constexpr (num_threads == words_per_block) {
       auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
         *(words_ + (block_index * words_per_block + rank))};
       auto const mask = policy_.word_pattern(hash_value, rank);
@@ -565,11 +586,12 @@ class bloom_filter_impl {
       if (num_keys == 0) { return; }
 
       auto constexpr block_size = 256;
+      auto constexpr group_size = has_configured_layout ? add_optimal_cg_size() : 0;
       void const* kernel        = reinterpret_cast<void const*>(
-        detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl>);
+        detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size>);
       auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
 
-      detail::bloom_filter_ns::add<block_size>
+      detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size>
         <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
     }
   }
@@ -609,7 +631,12 @@ class bloom_filter_impl {
   [[nodiscard]] __device__ bool contains(ProbeKey const& key) const
   {
     auto const hash_value = policy_.hash(key);
-    return contains_hash(hash_value, policy_.block_index(hash_value, num_blocks_));
+    auto const block      = policy_.block_index(hash_value, num_blocks_);
+    if constexpr (has_configured_layout) {
+      return contains_slices<layout_type::contains_words_per_thread, 1>(hash_value, block, 0);
+    } else {
+      return contains_hash(hash_value, block);
+    }
   }
 
 #if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
@@ -638,38 +665,26 @@ class bloom_filter_impl {
   template <class CG, class ProbeKey>
   [[nodiscard]] __device__ bool contains(CG group, ProbeKey const& key) const
   {
-    constexpr auto num_threads         = tile_size_v<CG>;
-    constexpr auto optimal_num_threads = (num_threads == 4 && words_per_block == 8 && sizeof(word_type) == 4) ? 4 : contains_optimal_cg_size();
-    constexpr auto words_per_thread    = words_per_block / optimal_num_threads;
+    constexpr auto num_threads = tile_size_v<CG>;
+    constexpr auto words_per_slice = [] {
+      if constexpr (has_configured_layout) {
+        return layout_type::contains_words_per_thread;
+      } else {
+        constexpr auto optimal_threads =
+          (num_threads == 4 && words_per_block == 8 && sizeof(word_type) == 4)
+            ? 4 : contains_optimal_cg_size();
+        return words_per_block / optimal_threads;
+      }
+    }();
 
-    // If single thread is optimal, use scalar contains
-    if constexpr (num_threads == 1 or optimal_num_threads == 1) {
+    if constexpr (num_threads == 1 ||
+                  (!has_configured_layout && words_per_slice == words_per_block)) {
       return this->contains(key);
     } else {
-      auto const rank       = group.thread_rank();
       auto const hash_value = policy_.hash(key);
-      bool success          = true;
-
-// Use pragma unroll instead of cuda::static_for to avoid CUDA 12.0 compatibility issues
-#pragma unroll
-      for (uint32_t i = rank; i < optimal_num_threads; i += num_threads) {
-        auto const thread_offset  = i * words_per_thread;
-        auto const stored_pattern = this->vec_load_words<words_per_thread>(
-          policy_.block_index(hash_value, num_blocks_) * words_per_block + thread_offset);
-#pragma unroll words_per_thread
-        for (uint32_t j = 0; j < words_per_thread; ++j) {
-          auto const expected_pattern = policy_.word_pattern(hash_value, thread_offset + j);
-          if ((stored_pattern[j] & expected_pattern) != expected_pattern) {
-            success = false;
-            if constexpr (policy_options::early_exit_contains) { break; }
-          }
-        }
-        if constexpr (policy_options::early_exit_contains) {
-          if (!success) { break; }
-        }
-      }
-
-      return group.all(success);
+      auto const block      = policy_.block_index(hash_value, num_blocks_);
+      return group.all(
+        contains_slices<words_per_slice, num_threads>(hash_value, block, group.thread_rank()));
     }
   }
 
@@ -749,7 +764,7 @@ class bloom_filter_impl {
     if (num_keys == 0) { return; }
 
     // Use four readers per 32-byte block once the filter spans at least 128 MiB.
-    if constexpr (words_per_block == 8 && sizeof(word_type) == 4) {
+    if constexpr (!has_configured_layout && words_per_block == 8 && sizeof(word_type) == 4) {
       if (static_cast<cuda::std::size_t>(num_blocks_) >= (1u << 22)) {
         constexpr auto block_size = 128;
         auto const grid = cuco::detail::grid_size(num_keys, 4, cuco::detail::default_stride(), block_size);
@@ -875,6 +890,48 @@ class bloom_filter_impl {
     return true;
   }
 
+  template <uint32_t Threads, class HashValue, class Index>
+  __device__ void add_in_layout(HashValue hash, Index block, uint32_t rank)
+  {
+    constexpr auto words_per_slice = layout_type::add_words_per_thread;
+    constexpr auto slices          = words_per_block / words_per_slice;
+#pragma unroll
+    for (uint32_t slice = rank; slice < slices; slice += Threads) {
+      auto const first_word = slice * words_per_slice;
+#pragma unroll
+      for (uint32_t i = 0; i < words_per_slice; ++i) {
+        auto const word = first_word + i;
+        auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
+          *(words_ + (block * words_per_block + word))};
+        auto const mask = policy_.word_pattern(hash, word);
+        if (should_update_word(atom_word, mask)) {
+          atom_word.fetch_or(mask, cuda::memory_order_relaxed);
+        }
+      }
+    }
+  }
+
+  template <uint32_t WordsPerSlice, uint32_t Threads, class HashValue, class Index>
+  [[nodiscard]] __device__ bool contains_slices(HashValue hash, Index block, uint32_t rank) const
+  {
+    constexpr auto slices = words_per_block / WordsPerSlice;
+    bool found            = true;
+#pragma unroll
+    for (uint32_t slice = rank; slice < slices; slice += Threads) {
+      auto const first_word = slice * WordsPerSlice;
+      auto const stored = this->vec_load_words<WordsPerSlice>(block * words_per_block + first_word);
+#pragma unroll
+      for (uint32_t i = 0; i < WordsPerSlice; ++i) {
+        auto const mask = policy_.word_pattern(hash, first_word + i);
+        if ((stored[i] & mask) != mask) {
+          found = false;
+          if constexpr (policy_options::early_exit_contains) { return false; }
+        }
+      }
+    }
+    return found;
+  }
+
   template <class HashValue, class Index>
   [[nodiscard]] __device__ bool contains_hash(HashValue hash, Index block) const
   {
@@ -957,14 +1014,22 @@ class bloom_filter_impl {
 
   [[nodiscard]] __host__ __device__ static constexpr int32_t add_optimal_cg_size()
   {
-    return words_per_block;  // one thread per word so atomic updates can be coalesced
+    if constexpr (has_configured_layout) {
+      return layout_type::add_threads;
+    } else {
+      return words_per_block;  // one thread per word so atomic updates can be coalesced
+    }
   }
 
   [[nodiscard]] __host__ __device__ static constexpr int32_t contains_optimal_cg_size()
   {
-    constexpr auto word_bytes  = sizeof(word_type);
-    constexpr auto block_bytes = word_bytes * words_per_block;
-    return block_bytes / max_vec_bytes();  // one vector load per thread
+    if constexpr (has_configured_layout) {
+      return layout_type::contains_threads;
+    } else {
+      constexpr auto word_bytes  = sizeof(word_type);
+      constexpr auto block_bytes = word_bytes * words_per_block;
+      return block_bytes / max_vec_bytes();  // one vector load per thread
+    }
   }
 
   word_type* words_;
