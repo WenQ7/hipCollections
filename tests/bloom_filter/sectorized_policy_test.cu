@@ -2,6 +2,7 @@
 
 #include <cuco/bloom_filter.cuh>
 
+#include <thrust/iterator/constant_iterator.h>
 #include <thrust/device_ptr.h>
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
@@ -25,6 +26,32 @@ struct hash64 {
   }
 };
 
+enum class filter_path { bulk, conditional, device_ref };
+
+template <class Ref>
+__global__ void add_with_four_threads(Ref ref, key_type const* keys, std::size_t count)
+{
+  namespace cg = cooperative_groups;
+  auto const tile = cg::tiled_partition<4>(cg::this_thread_block());
+  auto const i    = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
+  if (i < count) { ref.add(tile, keys[i]); }
+}
+
+template <class Ref>
+__global__ void contains_with_two_threads(Ref ref,
+                                          key_type const* keys,
+                                          std::size_t count,
+                                          std::uint8_t* output)
+{
+  namespace cg = cooperative_groups;
+  auto const tile = cg::tiled_partition<2>(cg::this_thread_block());
+  auto const i    = (blockIdx.x * blockDim.x + threadIdx.x) / 2;
+  if (i < count) {
+    auto const found = ref.contains(tile, keys[i]);
+    if (tile.thread_rank() == 0) { output[i] = found; }
+  }
+}
+
 template <class T>
 std::uint64_t fingerprint(thrust::host_vector<T> const& data)
 {
@@ -38,7 +65,7 @@ std::uint64_t fingerprint(thrust::host_vector<T> const& data)
   return hash;
 }
 
-template <class Policy>
+template <class Policy, filter_path Path = filter_path::bulk>
 void check_filter(bool duplicates, std::uint64_t expected_bitmap, std::uint64_t expected_matches)
 {
   using filter_type =
@@ -55,8 +82,28 @@ void check_filter(bool duplicates, std::uint64_t expected_bitmap, std::uint64_t 
   thrust::device_vector<std::uint8_t> device_matches(keys.size());
 
   filter_type filter{cuco::extent<std::size_t>{block_count}};
-  filter.add(device_keys.begin(), device_keys.begin() + key_count);
-  filter.contains(device_keys.begin(), device_keys.end(), device_matches.begin());
+  if constexpr (Path == filter_path::conditional) {
+    auto const always_true = thrust::constant_iterator<bool>{true};
+    filter.add_if(
+      device_keys.begin(), device_keys.begin() + key_count, always_true, cuda::std::identity{});
+    filter.contains_if(device_keys.begin(),
+                       device_keys.end(),
+                       always_true,
+                       cuda::std::identity{},
+                       device_matches.begin());
+  } else if constexpr (Path == filter_path::device_ref) {
+    constexpr unsigned int threads = 128;
+    auto const* input              = thrust::raw_pointer_cast(device_keys.data());
+    auto* output                   = thrust::raw_pointer_cast(device_matches.data());
+    auto const add_blocks          = (key_count * 4 + threads - 1) / threads;
+    auto const contains_blocks     = (keys.size() * 2 + threads - 1) / threads;
+    add_with_four_threads<<<add_blocks, threads>>>(filter.ref(), input, key_count);
+    contains_with_two_threads<<<contains_blocks, threads>>>(filter.ref(), input, keys.size(), output);
+    REQUIRE(hipDeviceSynchronize() == hipSuccess);
+  } else {
+    filter.add(device_keys.begin(), device_keys.begin() + key_count);
+    filter.contains(device_keys.begin(), device_keys.end(), device_matches.begin());
+  }
 
   thrust::host_vector<std::uint8_t> matches = device_matches;
   auto const first = thrust::device_pointer_cast(filter.data());
@@ -85,4 +132,27 @@ TEST_CASE("Sectorized Bloom filter matches the upstream bitmap and query results
   check_filter<early>(false, 0x5003816ae3b530d4ULL, 0xe9f951483160eaa6ULL);
   check_filter<combined>(false, 0x4d2d322602df9c07ULL, 0x08f6ddf75dd5baceULL);
   check_filter<combined>(true, 0xe94762afd50f0c3cULL, 0x53afa095d267a8d6ULL);
+}
+
+TEST_CASE("Sectorized Bloom insert and lookup use independent layouts", "[bloom]")
+{
+  using cuco::experimental::sectorized_bloom_filter_policy;
+  using cuco::experimental::sectorized_bloom_layout;
+  using wide_insert = sectorized_bloom_filter_policy<
+    key_type, hash64, 4, 8, 8, false, false, false, sectorized_bloom_layout<8, 1, 2, 4>>;
+  using multistep = sectorized_bloom_filter_policy<
+    key_type, hash64, 4, 8, 12, false, true, true, sectorized_bloom_layout<2, 2, 4, 1>>;
+  using scalar = sectorized_bloom_filter_policy<
+    key_type, hash64, 4, 8, 8, true, false, true, sectorized_bloom_layout<1, 2, 1, 1>>;
+  using words64 = sectorized_bloom_filter_policy<
+    key_type, hash64, 8, 4, 16, true, true, true, sectorized_bloom_layout<4, 1, 2, 2>>;
+
+  check_filter<wide_insert>(false, 0xf2196455e3bac680ULL, 0x1ec06429d12a24bfULL);
+  check_filter<multistep>(false, 0x5003816ae3b530d4ULL, 0xe9f951483160eaa6ULL);
+  check_filter<multistep, filter_path::conditional>(
+    false, 0x5003816ae3b530d4ULL, 0xe9f951483160eaa6ULL);
+  check_filter<multistep, filter_path::device_ref>(
+    false, 0x5003816ae3b530d4ULL, 0xe9f951483160eaa6ULL);
+  check_filter<scalar>(false, 0x69548d9d395ec70cULL, 0xcb3bf57be44955dcULL);
+  check_filter<words64>(true, 0xe94762afd50f0c3cULL, 0x53afa095d267a8d6ULL);
 }
