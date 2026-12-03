@@ -91,6 +91,7 @@ CUCO_SUPPRESS_KERNEL_WARNINGS
  */
 template <int CGSize,
           int BlockSize,
+          bool EraseFree = false,
           typename InputIt,
           typename StencilIt,
           typename Predicate,
@@ -119,7 +120,14 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_if_n(InputIt first,
         auto const tile =
           cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(
             cooperative_groups::this_thread_block());
-        if (ref.insert(tile, insert_element) && tile.thread_rank() == 0) { thread_num_successes++; }
+        auto const inserted = [&] {
+          if constexpr (EraseFree) {
+            return ref.insert_without_erased(tile, insert_element);
+          } else {
+            return ref.insert(tile, insert_element);
+          }
+        }();
+        if (inserted && tile.thread_rank() == 0) { thread_num_successes++; }
       }
     }
     idx += loop_stride;
@@ -159,6 +167,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_if_n(InputIt first,
  */
 template <int CGSize,
           int BlockSize,
+          bool EraseFree = false,
           typename InputIt,
           typename StencilIt,
           typename Predicate,
@@ -178,7 +187,11 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_if_n(
         auto const tile =
           cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(
             cooperative_groups::this_thread_block());
-        ref.insert(tile, insert_element);
+        if constexpr (EraseFree) {
+          ref.insert_without_erased(tile, insert_element);
+        } else {
+          ref.insert(tile, insert_element);
+        }
       }
     }
     idx += loop_stride;

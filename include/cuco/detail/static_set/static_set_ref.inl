@@ -430,8 +430,17 @@ class operator_impl<op::insert_tag,
     if (ref_.erased_key_sentinel() != ref_.empty_key_sentinel()) {
       return ref_.impl_.template insert<true>(group, value);
     } else {
-      return ref_.impl_.template insert<false>(group, value);
+      return insert_without_erased(group, value);
     }
+  }
+
+  static constexpr bool erase_free_insert_enabled = true;
+
+  template <typename Value, typename ParentCG>
+  __device__ bool insert_without_erased(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
+  {
+    return static_cast<ref_type&>(*this).impl_.template insert<false>(group, value);
   }
 };
 

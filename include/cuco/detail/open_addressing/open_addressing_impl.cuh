@@ -57,6 +57,10 @@ namespace cub = hipcub;
 #include <cuda/atomic>
 #include <cuda/iterator>
 #include <cuda/std/functional>
+#include <cuda/std/type_traits>
+#include <thrust/iterator/constant_iterator.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include <cmath>
 #include <cstdint>
@@ -64,6 +68,20 @@ namespace cub = hipcub;
 
 namespace cuco {
 namespace detail {
+
+template <class Ref, class Launch>
+void dispatch_insert(Ref const& ref, Launch launch)
+{
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+  if constexpr (Ref::cg_size > 1 && requires { Ref::erase_free_insert_enabled; }) {
+    if (cuco::detail::bitwise_compare(ref.empty_key_sentinel(), ref.erased_key_sentinel())) {
+      launch(cuda::std::true_type{});
+      return;
+    }
+  }
+#endif
+  launch(cuda::std::false_type{});
+}
 /**
  * @brief An open addressing impl class.
  *
@@ -367,9 +385,11 @@ class open_addressing_impl {
       block_size);
     auto const grid_size = has_payload && cg_size == 8 ? cuco::detail::bulk_grid_limit_gfx938(blocks) : blocks;
 
-    detail::open_addressing_ns::insert_if_n<cg_size, block_size>
-      <<<grid_size, block_size, 0, stream.get()>>>(
-        first, num_keys, stencil, pred, counter.data(), container_ref);
+    dispatch_insert(container_ref, [&](auto erase_free) {
+      detail::open_addressing_ns::insert_if_n<cg_size, block_size, decltype(erase_free)::value>
+        <<<grid_size, block_size, 0, stream.get()>>>(
+          first, num_keys, stencil, pred, counter.data(), container_ref);
+    });
 
     return counter.load_to_host(stream);
   }
@@ -413,9 +433,11 @@ class open_addressing_impl {
       block_size);
     auto const grid_size = has_payload && cg_size == 8 ? cuco::detail::bulk_grid_limit_gfx938(blocks) : blocks;
 
-    detail::open_addressing_ns::insert_if_n<cg_size, block_size>
-      <<<grid_size, block_size, 0, stream.get()>>>(
-        first, num_keys, stencil, pred, container_ref);
+    dispatch_insert(container_ref, [&](auto erase_free) {
+      detail::open_addressing_ns::insert_if_n<cg_size, block_size, decltype(erase_free)::value>
+        <<<grid_size, block_size, 0, stream.get()>>>(
+          first, num_keys, stencil, pred, container_ref);
+    });
   }
 
   /**
