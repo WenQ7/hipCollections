@@ -291,6 +291,13 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
   /// Inclusive bounds of the sorted bucket keys.
   cuda::std::uint32_t first_bucket_key = 0;
   cuda::std::uint32_t last_bucket_key = 0xffffffffu;
+  /// Inclusive container-key ranges inside the first and last outer buckets.
+  struct container_key_range {
+    cuda::std::uint16_t first = 0;
+    cuda::std::uint16_t last  = 0xffff;
+  };
+  container_key_range first_bucket_containers{};
+  container_key_range last_bucket_containers{};
   /// Whether the metadata is valid
   bool valid = false;
 
@@ -342,14 +349,13 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
     for (cuda::std::size_t i = 0; i < num_buckets; ++i) {
       cuda::std::uint32_t bucket_key;
       cuda::std::memcpy(&bucket_key, bitmap_ptr + byte_offset, sizeof(cuda::std::uint32_t));
-      if (i == 0) { first_bucket_key = bucket_key; }
-      last_bucket_key = bucket_key;
       byte_offset += sizeof(cuda::std::uint32_t);  // skip bucket key
       roaring_bitmap_metadata<cuda::std::uint32_t> bucket_meta{bitmap_ptr + byte_offset};
       if (!bucket_meta.valid) {
         valid = false;
         return;
       }
+      record_bucket_range(i, bucket_key, bucket_meta);
       bucket_metadata.emplace_back(byte_offset, bucket_key, bucket_meta);
       num_keys += bucket_meta.num_keys;
       byte_offset += bucket_meta.size_bytes;  // skip bucket
@@ -373,19 +379,33 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
     for (cuda::std::size_t i = 0; i < num_buckets; ++i) {
       cuda::std::uint32_t bucket_key;
       cuda::std::memcpy(&bucket_key, bitmap_ptr + byte_offset, sizeof(bucket_key));
-      if (i == 0) { first_bucket_key = bucket_key; }
-      last_bucket_key = bucket_key;
       byte_offset += sizeof(cuda::std::uint32_t);  // skip bucket key
       roaring_bitmap_metadata<cuda::std::uint32_t> bucket_meta{bitmap_ptr + byte_offset};
       if (!bucket_meta.valid) {
         valid = false;
         return;
       }
+      record_bucket_range(i, bucket_key, bucket_meta);
       num_keys += bucket_meta.num_keys;
       byte_offset += bucket_meta.size_bytes;  // skip bucket
     }
     size_bytes = byte_offset;
     valid      = true;
+  }
+
+ private:
+  __host__ __device__ void record_bucket_range(
+    cuda::std::size_t index,
+    cuda::std::uint32_t key,
+    roaring_bitmap_metadata<cuda::std::uint32_t> const& bucket) noexcept
+  {
+    auto const range = container_key_range{bucket.first_container_key, bucket.last_container_key};
+    if (index == 0) {
+      first_bucket_key        = key;
+      first_bucket_containers = range;
+    }
+    last_bucket_key        = key;
+    last_bucket_containers = range;
   }
 };
 }  // namespace cuco::experimental::detail
