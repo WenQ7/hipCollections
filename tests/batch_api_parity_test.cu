@@ -17,11 +17,20 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
 
 namespace {
+
+template <class Ref>
+__global__ void estimate_hll(Ref ref, std::size_t* output)
+{
+  auto const block = cooperative_groups::this_thread_block();
+  auto const estimate = ref.estimate(block);
+  if (block.thread_rank() == 0) { *output = estimate; }
+}
 
 template <class T>
 thrust::device_vector<T> device_values(std::initializer_list<T> values)
@@ -363,32 +372,54 @@ TEST_CASE("HyperLogLog bulk add preserves a nondefault hash seed")
 {
   using hash_type = cuco::xxhash_64<std::int32_t>;
   using estimator = cuco::hyperloglog<std::int32_t, cuda::thread_scope_device, hash_type>;
-  constexpr auto n = 1 << 16;
   auto const hash = hash_type{0x9d423ba753ull};
-  estimator scalar{cuco::sketch_size_kb{8}, hash};
-  estimator vectorized{cuco::sketch_size_kb{8}, hash};
-  auto const keys = thrust::make_counting_iterator(std::int32_t{0});
-  thrust::device_vector<std::int32_t> input(n);
-  thrust::sequence(input.begin(), input.end());
-  scalar.add(keys, keys + n);
-  vectorized.add(input.begin(), input.end());
+  for (auto const kb : {8, 128, 256}) {
+    auto const size = cuco::sketch_size_kb{static_cast<double>(kb)};
+    estimator scalar{size, hash};
+    estimator vectorized{size, hash};
+    auto const registers = scalar.sketch().size() / sizeof(int);
+    auto const n = kb == 8 ? 1 << 16 : static_cast<int>(registers) * 128;
+    auto const keys = thrust::make_counting_iterator(std::int32_t{0});
+    thrust::device_vector<std::int32_t> input(n);
+    thrust::sequence(input.begin(), input.end());
+    scalar.add(keys, keys + n);
+    vectorized.add(input.begin(), input.end());
 
-  auto const registers = scalar.sketch().size() / sizeof(int);
-  auto const mask = static_cast<std::uint64_t>(registers - 1);
-  std::vector<int> expected(registers);
-  for (int key = 0; key < n; ++key) {
-    auto const hashed = hash(key);
-    auto& rank = expected[hashed & mask];
-    rank = std::max(rank, std::countl_zero(hashed | mask) + 1);
+    auto const mask = static_cast<std::uint64_t>(registers - 1);
+    std::vector<int> expected(registers);
+    for (int key = 0; key < n; ++key) {
+      auto const hashed = hash(key);
+      auto& rank = expected[hashed & mask];
+      rank = std::max(rank, std::countl_zero(hashed | mask) + 1);
+    }
+    auto check = [&](auto const& sketch) {
+      std::vector<int> actual(registers);
+      REQUIRE(hipMemcpy(actual.data(), sketch.sketch().data(), sketch.sketch().size(),
+                        hipMemcpyDeviceToHost) == hipSuccess);
+      CHECK(actual == expected);
+    };
+    check(scalar);
+    check(vectorized);
   }
-  auto check = [&](auto const& sketch) {
-    std::vector<int> actual(registers);
-    REQUIRE(hipMemcpy(actual.data(), sketch.sketch().data(), sketch.sketch().size(),
-                      hipMemcpyDeviceToHost) == hipSuccess);
-    CHECK(actual == expected);
-  };
-  check(scalar);
-  check(vectorized);
+}
+
+TEST_CASE("HyperLogLog host and device estimates include ranks above 31")
+{
+  cuco::hyperloglog<std::int32_t> sketch{cuco::sketch_size_kb{8}};
+  auto const bytes = sketch.sketch();
+  std::vector<int> registers(bytes.size() / sizeof(int), 9);
+  std::fill_n(registers.begin(), registers.size() / 2, 41);
+  double weight_sum = 0;
+  for (auto const rank : registers) { weight_sum += std::ldexp(1.0, -rank); }
+  auto const finalize = cuco::hyperloglog_ns::detail::finalizer(std::countr_zero(registers.size()));
+  auto const expected = finalize(weight_sum, 0);
+
+  REQUIRE(hipMemcpy(bytes.data(), registers.data(), bytes.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(sketch.estimate() == expected);
+  thrust::device_vector<std::size_t> actual(1);
+  estimate_hll<<<1, 128>>>(sketch.ref(), actual.data().get());
+  REQUIRE(hipDeviceSynchronize() == hipSuccess);
+  CHECK(static_cast<std::size_t>(actual.front()) == expected);
 }
 
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
