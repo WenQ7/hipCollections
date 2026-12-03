@@ -51,6 +51,14 @@ constexpr index_type bulk_grid_limit_gfx938(index_type blocks) noexcept
 #endif
 }
 
+// HIP requires the total number of threads in a launch dimension to fit in 32 bits.
+// A grid-stride loop still covers the full range when it launches fewer blocks.
+constexpr index_type grid_stride_launch_limit(index_type blocks, std::int32_t block_size) noexcept
+{
+  auto const limit = static_cast<index_type>(UINT32_MAX) / block_size;
+  return blocks > limit ? bulk_grid_limit_gfx938(limit) : blocks;
+}
+
 /// Default stride
 constexpr std::int32_t default_stride() noexcept { return 1; }
 

@@ -9,10 +9,13 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/sequence.h>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <initializer_list>
 #include <vector>
@@ -137,6 +140,38 @@ TEST_CASE("Dynamic map preserves keys and values across growth and updates")
   thrust::device_vector<int> all_keys(host.size()), all_values(host.size());
   auto const ends = map.retrieve_all(all_keys.begin(), all_values.begin());
   CHECK(ends.first - all_keys.begin() == host.size() - 1);
+}
+
+TEST_CASE("HyperLogLog bulk add preserves a nondefault hash seed")
+{
+  using hash_type = cuco::xxhash_64<std::int32_t>;
+  using estimator = cuco::hyperloglog<std::int32_t, cuda::thread_scope_device, hash_type>;
+  constexpr auto n = 1 << 16;
+  auto const hash = hash_type{0x9d423ba753ull};
+  estimator scalar{cuco::sketch_size_kb{8}, hash};
+  estimator vectorized{cuco::sketch_size_kb{8}, hash};
+  auto const keys = thrust::make_counting_iterator(std::int32_t{0});
+  thrust::device_vector<std::int32_t> input(n);
+  thrust::sequence(input.begin(), input.end());
+  scalar.add(keys, keys + n);
+  vectorized.add(input.begin(), input.end());
+
+  auto const registers = scalar.sketch().size() / sizeof(int);
+  auto const mask = static_cast<std::uint64_t>(registers - 1);
+  std::vector<int> expected(registers);
+  for (int key = 0; key < n; ++key) {
+    auto const hashed = hash(key);
+    auto& rank = expected[hashed & mask];
+    rank = std::max(rank, std::countl_zero(hashed | mask) + 1);
+  }
+  auto check = [&](auto const& sketch) {
+    std::vector<int> actual(registers);
+    REQUIRE(hipMemcpy(actual.data(), sketch.sketch().data(), sketch.sketch().size(),
+                      hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(actual == expected);
+  };
+  check(scalar);
+  check(vectorized);
 }
 
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
