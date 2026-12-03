@@ -129,14 +129,18 @@ template <typename WordType, typename SizeType>
 CUCO_KERNEL void bit_counts_kernel(WordType const* words,
                                    SizeType* bit_counts,
                                    cuco::detail::index_type num_words,
-                                   bool flip_bits)
+                                   bool flip_bits,
+                                   SizeType tail_bits)
 {
   auto word_id      = cuco::detail::global_thread_id();
   auto const stride = cuco::detail::grid_stride();
 
   while (word_id < num_words) {
-    auto word           = words[word_id];
-    bit_counts[word_id] = cuda::std::popcount(flip_bits ? ~word : word);
+    WordType word = flip_bits ? ~words[word_id] : words[word_id];
+    if (word_id + 1 == num_words && tail_bits != 0) {
+      word &= (WordType{1} << tail_bits) - WordType{1};
+    }
+    bit_counts[word_id] = cuda::std::popcount(word);
     word_id += stride;
   }
 }
@@ -168,17 +172,17 @@ CUCO_KERNEL void encode_ranks_from_prefix_bit_counts(const SizeType* prefix_bit_
   auto const stride = cuco::detail::grid_stride();
 
   while (rank_id < num_blocks) {
-    SizeType word_id = rank_id * words_per_block;
-
-    // Set base value of rank
-    auto& rank = ranks[rank_id];
-    rank.set_base(prefix_bit_counts[word_id]);
+    auto const block_start = rank_id * words_per_block;
+    auto const first_word  = block_start < num_words ? block_start : num_words;
+    auto const base        = prefix_bit_counts[first_word];
+    auto& rank             = ranks[rank_id];
+    rank.set_base(base);
 
     if (rank_id < num_blocks - 1) {
-      // For each subsequent word in this block, compute deltas from base
-      for (SizeType block_offset = 0; block_offset < words_per_block - 1; block_offset++) {
-        auto delta = prefix_bit_counts[word_id + block_offset + 1] - prefix_bit_counts[word_id];
-        rank.offsets_[block_offset] = delta;
+      for (SizeType offset = 0; offset < words_per_block - 1; ++offset) {
+        auto const next = first_word + offset + 1;
+        auto const end  = next < num_words ? next : num_words;
+        rank.offsets_[offset] = prefix_bit_counts[end] - base;
       }
     }
     rank_id += stride;
@@ -195,14 +199,16 @@ CUCO_KERNEL void encode_ranks_from_prefix_bit_counts(const SizeType* prefix_bit_
  * @tparam SizeType Size type
  *
  * @param prefix_bit_counts Prefix sum array of per-word bit counts
- * @param selects_markers Ouput array indicating whether a block has selects entry or not
- * @param num_blocks Length of ouput array
+ * @param select_markers Output flags for select index entries
+ * @param num_words Number of input words
+ * @param num_blocks Number of rank blocks including the terminal sentinel
  * @param words_per_block Number of words in each block
  * @param bits_per_block Number of bits in each block
  */
 template <typename SizeType>
 CUCO_KERNEL void mark_blocks_with_select_entries(SizeType const* prefix_bit_counts,
                                                  SizeType* select_markers,
+                                                 SizeType num_words,
                                                  SizeType num_blocks,
                                                  SizeType words_per_block,
                                                  SizeType bits_per_block)
@@ -211,25 +217,20 @@ CUCO_KERNEL void mark_blocks_with_select_entries(SizeType const* prefix_bit_coun
   auto const stride = cuco::detail::grid_stride();
 
   while (block_id < num_blocks) {
-    if (block_id == 0) {  // Block 0 always has a selects entry
+    if (block_id == 0 || block_id + 1 == num_blocks) {
+      // Keep both the starting block and the terminal rank sentinel.
       select_markers[block_id] = 1;
-      block_id += stride;
-      continue;
-    }
+    } else {
+      auto const first_word = block_id * words_per_block;
+      auto const next_block = first_word + words_per_block;
+      auto const last_word  = next_block < num_words ? next_block : num_words;
+      auto const first      = prefix_bit_counts[first_word];
+      auto const last       = prefix_bit_counts[last_word];
 
-    select_markers[block_id] = 0;  // Always clear marker first
-    SizeType word_id         = block_id * words_per_block;
-    SizeType prev_count      = prefix_bit_counts[word_id];
-
-    for (size_t block_offset = 1; block_offset <= words_per_block; block_offset++) {
-      SizeType count = prefix_bit_counts[word_id + block_offset];
-
-      // Selects entry is added when cumulative bitcount crosses a multiple of bits_per_block
-      if ((prev_count - 1) / bits_per_block != (count - 1) / bits_per_block) {
-        select_markers[block_id] = 1;
-        break;
-      }
-      prev_count = count;
+      // Mark blocks containing a positive multiple of bits_per_block in [first, last).
+      select_markers[block_id] =
+        first != 0 && first < last &&
+        (first - 1) / bits_per_block != (last - 1) / bits_per_block;
     }
 
     block_id += stride;

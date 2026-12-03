@@ -169,7 +169,8 @@ constexpr void dynamic_bitset<Allocator>::build_ranks_and_selects(
 
   auto grid_size = cuco::detail::grid_size(num_words);
   bit_counts_kernel<<<grid_size, cuco::detail::default_block_size(), 0, stream.get()>>>(
-    thrust::raw_pointer_cast(words_.data()), bit_counts_begin, num_words, flip_bits);
+    thrust::raw_pointer_cast(words_.data()), bit_counts_begin, num_words, flip_bits,
+    n_bits_ % bits_per_word);
 
   std::size_t temp_storage_bytes = 0;
   using temp_allocator_type =
@@ -218,7 +219,7 @@ constexpr void dynamic_bitset<Allocator>::build_ranks_and_selects(
                                     cuco::detail::default_block_size(),
                                     0,
                                     stream.get()>>>(
-    bit_counts_begin, select_markers_begin, num_blocks, words_per_block, bits_per_block);
+    bit_counts_begin, select_markers_begin, num_words, num_blocks, words_per_block, bits_per_block);
 
   auto d_sum = reinterpret_cast<size_type*>(thrust::raw_pointer_cast(
     std::allocator_traits<temp_allocator_type>::allocate(temp_allocator, sizeof(size_type))));
@@ -413,14 +414,23 @@ dynamic_bitset<Allocator>::reference::subtract_rank_from_count(size_type& count,
 {
   count -= rank.base();
 
-  bool a0       = count >= rank.offsets_[0];
-  bool a1       = count >= rank.offsets_[1];
-  bool a2       = count >= rank.offsets_[2];
-  size_type inc = a0 + a1 + a2;
-
-  count -= (inc > 0) * rank.offsets_[inc - (inc > 0)];
-
-  return inc;
+  // Read the three packed offsets at fixed indices before selecting the word.
+  auto const offset_1 = static_cast<size_type>(rank.offsets_[0]);
+  auto const offset_2 = static_cast<size_type>(rank.offsets_[1]);
+  auto const offset_3 = static_cast<size_type>(rank.offsets_[2]);
+  if (count >= offset_3) {
+    count -= offset_3;
+    return 3;
+  }
+  if (count >= offset_2) {
+    count -= offset_2;
+    return 2;
+  }
+  if (count >= offset_1) {
+    count -= offset_1;
+    return 1;
+  }
+  return 0;
 }
 
 template <class Allocator>
