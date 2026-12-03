@@ -6,6 +6,7 @@
 #include <cuco/detail/utility/cuda.cuh>
 
 #include <cuda/std/atomic>
+#include <hipcub/hipcub.hpp>
 #include <hip/hip_cooperative_groups.h>
 #include <cstdint>
 
@@ -43,13 +44,10 @@ CUCO_KERNEL __launch_bounds__(block_size) void retrieve(Input first,
       count = ref.count(tile, key);
     }
 
-    auto prefix = count;
-#pragma unroll
-    for (unsigned delta = 1; delta < block_size; delta *= 2) {
-      auto const preceding = wave.shfl_up(prefix, delta);
-      if (lane >= delta) { prefix += preceding; }
-    }
-    auto const total = wave.shfl(prefix, block_size - 1);
+    using scan_type = hipcub::WarpScan<size_type, block_size>;
+    __shared__ typename scan_type::TempStorage scratch;
+    size_type prefix, total;
+    scan_type{scratch}.InclusiveSum(count, prefix, total);
     if (total == 0) { continue; }
     size_type start_offset{};
     if (lane == 0) { start_offset = counter->fetch_add(total, cuda::memory_order_relaxed); }
