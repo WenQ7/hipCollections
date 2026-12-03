@@ -239,6 +239,56 @@ TEST_CASE("Experimental dynamic map postpones tombstone rebuilds without hiding 
   CHECK((std::vector<int>(found.begin(), found.end()) == std::vector<int>{100, 26, 77, 50}));
 }
 
+TEST_CASE("Legacy dynamic map queries tolerate empty submaps before and after live entries")
+{
+  auto verify = [](auto zero) {
+    using key_type = decltype(zero);
+    using pair = cuco::pair<key_type, key_type>;
+    constexpr auto initial_slots = 1 << 17;
+    constexpr auto first_limit   = initial_slots * 3 / 5;
+    constexpr auto count         = initial_slots * 2 / 3;
+    cuco::dynamic_map<key_type, key_type> map{
+      initial_slots, cuco::empty_key<key_type>{-1}, cuco::empty_value<key_type>{-1},
+      cuco::erased_key<key_type>{-2}};
+    map.reserve(initial_slots * 5);
+
+    auto keys = thrust::make_counting_iterator(key_type{0});
+    auto values = thrust::make_transform_iterator(
+      keys, [] __device__(key_type key) { return pair{key, key + 1}; });
+    map.insert(values, values + count);
+    map.erase(keys, keys + first_limit);
+    REQUIRE(map.get_size() == count - first_limit);
+
+    auto const query = device_values<key_type>({0, first_limit, count - 1, count});
+    thrust::device_vector<key_type> result(query.size());
+    map.find(query.begin(), query.end(), result.begin());
+    thrust::host_vector<key_type> host_result = result;
+    CHECK((std::vector<key_type>(host_result.begin(), host_result.end()) ==
+           std::vector<key_type>{-1, first_limit + 1, count, -1}));
+
+    thrust::device_vector<key_type> gathered_keys(count - first_limit);
+    thrust::device_vector<key_type> gathered_values(count - first_limit);
+    auto const ends = map.retrieve_all(gathered_keys.begin(), gathered_values.begin());
+    REQUIRE(ends.first == gathered_keys.end());
+    REQUIRE(ends.second == gathered_values.end());
+    thrust::host_vector<key_type> host_keys = gathered_keys;
+    thrust::host_vector<key_type> host_values = gathered_values;
+    std::sort(host_keys.begin(), host_keys.end());
+    std::sort(host_values.begin(), host_values.end());
+    CHECK(std::equal(host_keys.begin(), host_keys.end(), keys + first_limit));
+    CHECK(std::equal(host_values.begin(), host_values.end(), keys + first_limit + 1));
+
+    map.erase(keys + first_limit, keys + count);
+    REQUIRE(map.get_size() == 0);
+    thrust::device_vector<bool> found(query.size(), true);
+    map.contains(query.begin(), query.end(), found.begin());
+    thrust::host_vector<bool> host_found = found;
+    CHECK(std::none_of(host_found.begin(), host_found.end(), [](bool x) { return x; }));
+  };
+  verify(std::int32_t{0});
+  verify(std::int64_t{0});
+}
+
 #if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
 TEST_CASE("Experimental dynamic map confirms upsert capacity with an exact count")
 {

@@ -592,6 +592,16 @@ class dynamic_map {
   float get_load_factor() const noexcept { return static_cast<float>(size_) / capacity_; }
 
  private:
+  [[nodiscard]] std::pair<std::size_t, std::size_t> submap_probe_range() const noexcept
+  {
+    std::size_t first = 0;
+    auto last = submaps_.size();
+    // Keep one view for the all-empty case so the query kernels still write misses.
+    while (last - first > 1 && submaps_[last - 1]->get_size() == 0) { --last; }
+    while (last - first > 1 && submaps_[first]->get_size() == 0) { ++first; }
+    return {first, last};
+  }
+
   key_type empty_key_sentinel_{};       ///< Key value that represents an empty slot
   mapped_type empty_value_sentinel_{};  ///< Initial value of empty slot
   key_type erased_key_sentinel_{};      ///< Key value that represents an erased slot

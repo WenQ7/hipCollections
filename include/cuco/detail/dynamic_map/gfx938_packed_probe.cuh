@@ -73,7 +73,7 @@ struct probe_hit {
   __device__ explicit operator bool() const { return owner >= 0; }
 };
 
-template <class Tile, class View>
+template <int QueryWidth, class Tile, class View>
 __device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint32_t hash,
                            std::int32_t key, std::int32_t empty)
 {
@@ -82,19 +82,46 @@ __device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint3
   static_assert(alignof(storage_slot) >= slot_atomic::required_alignment);
   // Legacy INT32 maps publish keys and values together with a packed CAS.
   auto* slots = reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
-  auto index  = extent.initial(hash + tile.thread_rank());
-  while (true) {
-    auto* address = slots + index;
-    auto const bits = slot_atomic{*address}.load(cuda::memory_order_relaxed);
-    auto const stored = cuda::std::bit_cast<slot_value>(bits);
-    auto const matched = tile.ballot(stored.first != empty && stored.first == key);
-    if (matched) { return {address, bits, __ffs(static_cast<int>(matched)) - 1}; }
-    if (tile.any(stored.first == empty)) { return {}; }
-    index = extent.advance(index);
+  auto const rank = tile.thread_rank();
+  auto index      = extent.initial(hash + rank);
+  if constexpr (QueryWidth == probe_width) {
+    while (true) {
+      auto* address      = slots + index;
+      auto const bits    = slot_atomic{*address}.load(cuda::memory_order_relaxed);
+      auto const stored  = cuda::std::bit_cast<slot_value>(bits);
+      auto const matched = tile.ballot(stored.first != empty && stored.first == key);
+      if (matched) { return {address, bits, __ffs(static_cast<int>(matched)) - 1}; }
+      if (tile.any(stored.first == empty)) { return {}; }
+      index = extent.advance(index);
+    }
+  } else {
+    static_assert(QueryWidth * 2 == probe_width);
+    // Preserve the original four-slot window, including 32-bit hash wrap before reduction.
+    auto second = extent.initial(hash + rank + QueryWidth);
+    while (true) {
+      auto* first_slot   = slots + index;
+      auto* second_slot  = slots + second;
+      auto const first_bits  = slot_atomic{*first_slot}.load(cuda::memory_order_relaxed);
+      auto const second_bits = slot_atomic{*second_slot}.load(cuda::memory_order_relaxed);
+      auto const first_key   = cuda::std::bit_cast<slot_value>(first_bits).first;
+      auto const second_key  = cuda::std::bit_cast<slot_value>(second_bits).first;
+      auto const first_match = tile.ballot(first_key != empty && first_key == key);
+      if (first_match) {
+        return {first_slot, first_bits, __ffs(static_cast<int>(first_match)) - 1};
+      }
+      auto const second_match = tile.ballot(second_key != empty && second_key == key);
+      if (second_match) {
+        return {second_slot, second_bits, __ffs(static_cast<int>(second_match)) - 1};
+      }
+      if (tile.any(first_key == empty || second_key == empty)) { return {}; }
+      index  = extent.advance(index);
+      second = extent.advance(second);
+    }
   }
 }
 
-template <bool Erase, bool Contains = false, class InputIt, class OutputIt, class View, class Hash, class Counter>
+template <bool Erase, bool Contains, int QueryWidth, class InputIt, class OutputIt,
+          class View, class Hash, class Counter>
 CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t n, OutputIt output,
                                                      View a, View b, slot_extent a_extent,
                                                      slot_extent b_extent, bool two, Hash hash,
@@ -102,17 +129,17 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
                                                      std::int32_t miss, Counter* a_count,
                                                      Counter* b_count)
 {
-  auto const tile = cooperative_groups::tiled_partition<probe_width>(
+  auto const tile = cooperative_groups::tiled_partition<QueryWidth>(
     cooperative_groups::this_thread_block());
-  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) / probe_width;
-  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size / probe_width;
+  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) / QueryWidth;
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size / QueryWidth;
   std::uint64_t removed = 0;
 
   for (auto i = start; i < n; i += stride) {
     auto const key = static_cast<std::int32_t>(*(first + i));
     auto const h = hash(key);
     auto const valid = key != empty && key != erased;
-    auto hit = valid ? probe(tile, a, a_extent, h, key, empty) : probe_hit{};
+    auto hit = valid ? probe<QueryWidth>(tile, a, a_extent, h, key, empty) : probe_hit{};
     if constexpr (Erase) {
       auto const tombstone = cuda::std::bit_cast<slot_bits>(slot_value{erased, miss});
       bool removed_first = false;
@@ -122,7 +149,7 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
         removed += removed_first;
       }
       if (two && valid && !tile.any(removed_first)) {
-        hit = probe(tile, b, b_extent, h, key, empty);
+        hit = probe<QueryWidth>(tile, b, b_extent, h, key, empty);
         if (hit && tile.thread_rank() == static_cast<unsigned>(hit.owner)) {
           if (slot_atomic{*hit.slot}.compare_exchange_strong(
                 hit.bits, tombstone, cuda::memory_order_relaxed)) {
@@ -131,7 +158,7 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
         }
       }
     } else {
-      if (!hit && two && valid) { hit = probe(tile, b, b_extent, h, key, empty); }
+      if (!hit && two && valid) { hit = probe<QueryWidth>(tile, b, b_extent, h, key, empty); }
       if constexpr (Contains) {
         if (tile.thread_rank() == 0) { *(output + i) = static_cast<bool>(hit); }
       } else {
@@ -197,11 +224,34 @@ CUCO_KERNEL __launch_bounds__(block_size) void gather(View view, std::size_t n, 
   }
 }
 
+template <int QueryWidth>
 inline int packed_grid(std::int64_t n)
 {
-  auto const tiles_per_block = block_size / probe_width;
+  auto const tiles_per_block = block_size / QueryWidth;
   auto const blocks = (n + tiles_per_block - 1) / tiles_per_block;
   return static_cast<int>(cuda::std::min<std::int64_t>(blocks, max_blocks));
+}
+
+template <bool Erase, bool Contains = false, class InputIt, class OutputIt,
+          class View, class Hash, class Counter>
+void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b,
+                  slot_extent a_extent, slot_extent b_extent, bool two, Hash hash,
+                  std::int32_t empty, std::int32_t erased, std::int32_t miss,
+                  Counter* a_count, Counter* b_count, cudaStream_t stream)
+{
+  if constexpr (!Contains) {
+    constexpr auto slots_per_l2 = (8u << 20) / sizeof(slot_bits);
+    auto const slots = static_cast<std::uint64_t>(a_extent.size) + (two ? b_extent.size : 0);
+    // Within this working set, assigning each lane two reads increases the number
+    // of independent queries per wave. Wider tiles sustain larger random reads.
+    if (n >= (1 << 18) && slots >= slots_per_l2 && slots <= 4 * slots_per_l2) {
+      query<Erase, Contains, 2><<<packed_grid<2>(n), block_size, 0, stream>>>(
+        first, n, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss, a_count, b_count);
+      return;
+    }
+  }
+  query<Erase, Contains, probe_width><<<packed_grid<probe_width>(n), block_size, 0, stream>>>(
+    first, n, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss, a_count, b_count);
 }
 
 }  // namespace cuco::detail::dynamic_gfx938
