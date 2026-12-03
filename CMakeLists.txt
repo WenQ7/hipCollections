@@ -157,6 +157,7 @@ add_library(cuco::cuco ALIAS cuco)
 if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
   target_compile_definitions(cuco INTERFACE CUCO_GFX938_GRID_LIMIT=1
                                             CUCO_GFX938_BLOOM_COVERAGE=1
+                                            CUCO_GFX938_MULTIMAP_INSERT=1
                                             CUCO_GFX938_MULTISET_RETRIEVE=1)
 endif()
 target_include_directories(cuco INTERFACE

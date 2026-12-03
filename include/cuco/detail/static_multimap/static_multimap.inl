@@ -32,6 +32,9 @@
 // THE SOFTWARE.
 
 #include <cuco/detail/bitwise_compare.cuh>
+#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
+#include <cuco/detail/static_multimap/gfx938_insert.cuh>
+#endif
 #include <cuco/detail/storage/counter_storage.cuh>
 #include <cuco/detail/utility/cuda.hpp>
 
@@ -191,6 +194,33 @@ template <typename InputIt>
 void static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::
   insert_async(InputIt first, InputIt last, cuda::stream_ref stream) noexcept
 {
+#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
+  using default_probe = cuco::double_hashing<8, cuco::default_hash_function<Key>>;
+  using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                cuda::std::is_same_v<Storage, cuco::storage<2>> &&
+                cuda::std::is_same_v<input_type, value_type>) {
+    auto view = ref(op::insert);
+    auto const extent = static_cast<std::size_t>(view.bucket_extent());
+    auto const buckets = extent / 16;
+    if (extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
+        view.empty_key_sentinel() == view.erased_key_sentinel()) {
+      auto const n = cuco::detail::distance(first, last);
+      if (n == 0) { return; }
+      constexpr int threads = 256;
+      auto const grid = cuco::detail::grid_size(n, 1, 1, threads);
+      using divisor = cuco::detail::gfx938_multimap::bucket_divisor;
+      auto const [primary_hash, secondary_hash] = view.hash_function();
+      auto const size = static_cast<std::uint32_t>(buckets);
+      cuco::detail::gfx938_multimap::insert<threads, Scope>
+        <<<cuco::detail::bulk_grid_limit_gfx938(grid), threads, 0, stream.get()>>>(
+          first, n, view, primary_hash, secondary_hash, divisor{size}, divisor{size - 1});
+      return;
+    }
+  }
+#endif
   impl_->insert_async(first, last, ref(op::insert), stream);
 }
 
