@@ -68,6 +68,8 @@ class roaring_bitmap_impl {
 
 template <>
 class roaring_bitmap_impl<cuda::std::uint32_t> {
+  enum class offset_table { detect, stored, implicit };
+
  public:
   using storage_ref_type = roaring_bitmap_storage_ref<cuda::std::uint32_t>;
 
@@ -114,29 +116,46 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
         cuda::std::distance(first, last),
         cuda::proclaim_return_type<bool>([] __device__(auto /* dummy */) { return false; }),
         stream.get());
+    } else if (storage_ref_.metadata().container_offsets == 0) {
+      contains_bulk<offset_table::implicit>(first, last, contained, stream);
     } else {
-      (void) cub::DeviceTransform::Transform(
-        first,
-        contained,
-        cuda::std::distance(first, last),
-        cuda::proclaim_return_type<bool>(
-          [*this] __device__(auto key) { return this->contains(key); }),
-        stream.get());
+      contains_bulk<offset_table::stored>(first, last, contained, stream);
     }
   }
 
   __device__ bool contains(cuda::std::uint32_t value) const
   {
+    return contains_value<offset_table::detect>(value);
+  }
+
+  template <offset_table Table, class InputIt, class OutputIt>
+  __host__ void contains_bulk(InputIt first,
+                              InputIt last,
+                              OutputIt contained,
+                              cuda::stream_ref stream) const
+  {
+    (void)cub::DeviceTransform::Transform(
+      first,
+      contained,
+      cuda::std::distance(first, last),
+      cuda::proclaim_return_type<bool>(
+        [*this] __device__(auto key) { return this->contains_value<Table>(key); }),
+      stream.get());
+  }
+
+  template <offset_table Table>
+  __device__ bool contains_value(cuda::std::uint32_t value) const
+  {
     if (storage_ref_.metadata().num_keys == 0) { return false; }
 
     if (aligned_16_) {
-      return this->dispatch_contains<true>(value);
+      return this->dispatch_contains<true, Table>(value);
     } else {
-      return this->dispatch_contains<false>(value);
+      return this->dispatch_contains<false, Table>(value);
     }
   }
 
-  template <bool Aligned>
+  template <bool Aligned, offset_table Table>
   __device__ bool dispatch_contains(cuda::std::uint32_t value) const
   {
     cuda::std::uint16_t const upper = value >> 16;
@@ -160,7 +179,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
         } else {
           key = misaligned_load<cuda::std::uint16_t>(key_ptr);
         }
-        if (key == upper) { return this->contains_container<Aligned>(lower, i); }
+        if (key == upper) { return this->contains_container<Aligned, Table>(lower, i); }
         if (key > upper) { return false; }
       }
     } else {
@@ -178,7 +197,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
         }
 
         if (key == upper) {
-          return this->contains_container<Aligned>(lower, mid);
+          return this->contains_container<Aligned, Table>(lower, mid);
         } else if (key < upper) {
           left = mid + 1;
         } else {
@@ -206,20 +225,20 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     return storage_ref_.metadata().size_bytes;
   }
 
-  template <bool Aligned>
+  template <bool Aligned, offset_table Table>
   __device__ bool contains_container(cuda::std::uint16_t lower, cuda::std::uint32_t index) const
   {
     cuda::std::uint32_t offset;
-    if (storage_ref_.metadata().offsets_in_serialized_data) {
+    bool const implicit = Table == offset_table::implicit ||
+                          (Table == offset_table::detect &&
+                           storage_ref_.metadata().container_offsets == 0);
+    if (implicit) {
+      offset = storage_ref_.metadata().implicit_container_offset(storage_ref_.data(), index);
+    } else {
       cuda::std::byte const* offset_ptr =
         storage_ref_.container_offsets() + index * sizeof(cuda::std::uint32_t);
-      if (offsets_aligned_) {
-        offset = aligned_load<cuda::std::uint32_t>(offset_ptr);
-      } else {
-        offset = misaligned_load<cuda::std::uint32_t>(offset_ptr);
-      }
-    } else {
-      offset = storage_ref_.metadata().computed_offsets[index];
+      offset = offsets_aligned_ ? aligned_load<cuda::std::uint32_t>(offset_ptr)
+                                : misaligned_load<cuda::std::uint32_t>(offset_ptr);
     }
     cuda::std::byte const* container = storage_ref_.data() + offset;
     if (storage_ref_.metadata().has_run and check_bit(storage_ref_.run_container_bitmap(), index)) {
