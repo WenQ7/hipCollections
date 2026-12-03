@@ -47,12 +47,43 @@ namespace cub = hipcub;
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/std/cstdint>
+#include <cuda/std/type_traits>
+#include <cuda/std/utility>
 #include <cuda/stream_ref>
 
 #include <cassert>
+#include <cstdint>
 #include <memory>
 
 namespace cuco {
+
+#if defined(CUCO_GFX938_VECTOR_INIT) && CUCO_GFX938_VECTOR_INIT
+namespace detail {
+
+template <class T>
+CUCO_KERNEL void initialize_contiguous_slots(T* slots, std::size_t size, T value)
+{
+  constexpr std::size_t items_per_pack = 16 / sizeof(T);
+  auto const packed_value = [&]<std::size_t... I>(cuda::std::index_sequence<I...>) {
+    struct alignas(16) slot_pack {
+      T values[items_per_pack];
+    };
+    return slot_pack{{(static_cast<void>(I), value)...}};
+  }(cuda::std::make_index_sequence<items_per_pack>{});
+
+  auto const packs  = size / items_per_pack;
+  auto const thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  auto const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  for (auto pack = thread; pack < packs; pack += stride) {
+    auto* output =
+      __builtin_assume_aligned(slots + pack * items_per_pack, alignof(decltype(packed_value)));
+    __builtin_memcpy(output, &packed_value, sizeof(packed_value));
+  }
+  if (thread < size % items_per_pack) { slots[packs * items_per_pack + thread] = value; }
+}
+
+}  // namespace detail
+#endif
 
 template <typename T, int BucketSize, typename Extent>
 __host__ __device__ constexpr bucket_storage_ref<T, BucketSize, Extent>::bucket_storage_ref(
@@ -174,6 +205,20 @@ void bucket_storage<T, BucketSize, Extent, Allocator>::initialize_async(value_ty
                                                                         cuda::stream_ref stream)
 {
   if (this->capacity() == 0) { return; }
+
+#if defined(CUCO_GFX938_VECTOR_INIT) && CUCO_GFX938_VECTOR_INIT
+  if constexpr (cuda::std::is_trivially_copyable_v<T> && 16 % sizeof(T) == 0) {
+    if (reinterpret_cast<std::uintptr_t>(this->data()) % 16 == 0) {
+      constexpr int block_size = 256;
+      auto const blocks = detail::bulk_grid_limit_gfx938(
+        detail::grid_size(this->capacity(), 1, 16 / sizeof(T), block_size));
+      detail::initialize_contiguous_slots<<<blocks, block_size, 0, stream.get()>>>(
+        this->data(), this->capacity(), key);
+      CUCO_CUDA_TRY(cudaGetLastError());
+      return;
+    }
+  }
+#endif
 
   auto ftor = cuco::detail::initialize_functor<size_type, T>{this->data(), key};
   CUCO_CUDA_TRY(cub::DeviceFor::Bulk(this->capacity(), ftor, stream.get()));
