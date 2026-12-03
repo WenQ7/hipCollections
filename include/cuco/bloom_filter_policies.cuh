@@ -19,6 +19,7 @@
 #include <cuco/detail/bloom_filter/arrow_filter_policy.cuh>
 #include <cuco/detail/bloom_filter/default_filter_policy_impl.cuh>
 #include <cuco/hash_functions.cuh>
+#include <cuco/sectorized_bloom_filter_policy.cuh>
 
 #include <cstdint>
 
