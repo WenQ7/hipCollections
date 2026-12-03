@@ -50,6 +50,7 @@
 #include <cuda/std/__algorithm/max.h>  // TODO #include <cuda/std/algorithm> once available
 #include <cuda/std/bit>
 #include <cuda/std/cstddef>
+#include <cuda/std/iterator>
 #include <cuda/std/limits>
 #include <cuda/std/span>
 #include <cuda/std/type_traits>
@@ -231,11 +232,20 @@ class hyperloglog_impl {
       };
 
       void const* kernel = nullptr;
-      if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
+      using input_value = typename cuda::std::iterator_traits<InputIt>::value_type;
+      if constexpr (thrust::is_contiguous_iterator_v<InputIt> &&
+                    cuda::std::is_same_v<cuda::std::remove_cv_t<input_value>, value_type>) {
         auto const ptr = thrust::raw_pointer_cast(&first[0]);
+        auto const address = reinterpret_cast<cuda::std::uintptr_t>(ptr);
         constexpr auto vector_bytes = packed ? 16 : 32;
-        auto const alignment =
-          1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | vector_bytes);
+        bool wide = false;
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+        if constexpr (!packed && cuda::std::is_integral_v<value_type> && sizeof(value_type) == 4) {
+          // A wide load needs enough tiles to keep the device busy.
+          wide = num_items >= (1 << 24) && (address & 127u) == 0;
+        }
+#endif
+        auto const alignment = wide ? 128 : 1 << cuda::std::countr_zero(address | vector_bytes);
         switch (alignment / sizeof(value_type)) {
           case 2:
             kernel = reinterpret_cast<void const*>(
@@ -253,6 +263,14 @@ class hyperloglog_impl {
             kernel = reinterpret_cast<void const*>(
               cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl, threads, packed>);
             break;
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+          case 32:
+            if constexpr (!packed && cuda::std::is_integral_v<value_type> && sizeof(value_type) == 4) {
+              kernel = reinterpret_cast<void const*>(
+                cuco::hyperloglog_ns::detail::add_shmem_vectorized<32, hyperloglog_impl, threads>);
+            }
+            break;
+#endif
         }
         if (kernel != nullptr && try_launch(kernel, ptr)) { return true; }
       }

@@ -206,6 +206,27 @@ TEST_CASE("HyperLogLog host and device estimates include ranks above 31")
   CHECK(static_cast<std::size_t>(actual.front()) == expected);
 }
 
+TEST_CASE("HyperLogLog bulk add converts elements before hashing")
+{
+  constexpr auto n = 1 << 16;
+  auto const size = cuco::sketch_size_kb{8};
+  cuco::hyperloglog<std::int64_t> converted{size};
+  cuco::hyperloglog<std::int64_t> reference{size};
+  thrust::device_vector<std::int32_t> input(2 * n, 0);
+  thrust::sequence(input.begin(), input.begin() + n, std::int32_t{-n / 2});
+  converted.add(input.begin(), input.begin() + n);
+  auto const keys = thrust::make_counting_iterator(std::int64_t{-n / 2});
+  reference.add(keys, keys + n);
+
+  auto read_sketch = [](auto const& estimator) {
+    auto const bytes = estimator.sketch();
+    std::vector<int> values(bytes.size() / sizeof(int));
+    REQUIRE(hipMemcpy(values.data(), bytes.data(), bytes.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    return values;
+  };
+  CHECK(read_sketch(converted) == read_sketch(reference));
+}
+
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
 {
   using key_type = std::uint32_t;
