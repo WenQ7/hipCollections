@@ -41,6 +41,10 @@ namespace thrust {
 }
 #endif
 
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+#include <cuco/detail/dynamic_map/gfx938_packed_probe.cuh>
+#endif
+
 namespace cuco {
 
 template <typename Key, typename Value, cuda::thread_scope Scope, typename Allocator>
@@ -182,6 +186,13 @@ void dynamic_map<Key, Value, Scope, Allocator>::insert(
 
       auto const n         = std::min(capacity_remaining, num_to_insert);
       auto const grid_size = (tile_size * n + stride * block_size - 1) / (stride * block_size);
+      auto probe_submaps = submaps_.size();
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+      // reserve() can allocate submaps that will not receive any keys until a later batch.
+      while (probe_submaps > submap_idx + 1 && submaps_[probe_submaps - 1]->get_size() == 0) {
+        --probe_submaps;
+      }
+#endif
 
       detail::insert<block_size, tile_size, cuco::pair<key_type, mapped_type>>
         <<<grid_size, block_size, 0, stream>>>(first,
@@ -190,7 +201,7 @@ void dynamic_map<Key, Value, Scope, Allocator>::insert(
                                                submap_mutable_views_.data().get(),
                                                submap_num_successes_.data().get(),
                                                submap_idx,
-                                               submaps_.size(),
+                                               probe_submaps,
                                                hash,
                                                key_equal);
 
@@ -224,7 +235,43 @@ void dynamic_map<Key, Value, Scope, Allocator>::erase(
   auto constexpr tile_size  = 4;
 
   auto const num_keys  = std::distance(first, last);
+  if (num_keys == 0) { return; }
   auto const grid_size = (tile_size * num_keys + stride * block_size - 1) / (stride * block_size);
+
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  namespace packed = detail::dynamic_gfx938;
+  if constexpr (packed::supports_packed_probe<Key, Value, Hash, KeyEqual, Scope>) {
+    if (submaps_.size() <= 2 && erased_key_sentinel_ != empty_key_sentinel_ &&
+        static_cast<std::uint64_t>(num_keys) <= UINT32_MAX) {
+      bool const two = submaps_.size() == 2;
+      auto& a = *submaps_[0];
+      auto& b = *submaps_[two ? 1 : 0];
+      if (packed::supports_extent(a.get_capacity()) && packed::supports_extent(b.get_capacity())) {
+        atomic_ctr_type* ac = submap_num_successes_[0];
+        atomic_ctr_type* bc = submap_num_successes_[two ? 1 : 0];
+        CUCO_CUDA_TRY(cudaMemsetAsync(ac, 0, sizeof(atomic_ctr_type), stream));
+        if (two) { CUCO_CUDA_TRY(cudaMemsetAsync(bc, 0, sizeof(atomic_ctr_type), stream)); }
+        packed::query<true><<<packed::packed_grid(num_keys), packed::block_size, 0, stream>>>(
+          first, num_keys, first, a.get_device_mutable_view(), b.get_device_mutable_view(),
+          packed::slot_extent{static_cast<std::uint32_t>(a.get_capacity())},
+          packed::slot_extent{static_cast<std::uint32_t>(b.get_capacity())}, two, hash,
+          empty_key_sentinel_, erased_key_sentinel_, empty_value_sentinel_, ac, bc);
+        std::size_t removed[2]{};
+        CUCO_CUDA_TRY(cudaMemcpyAsync(&removed[0], ac, sizeof(atomic_ctr_type),
+                                    cudaMemcpyDeviceToHost, stream));
+        if (two) {
+          CUCO_CUDA_TRY(cudaMemcpyAsync(&removed[1], bc, sizeof(atomic_ctr_type),
+                                      cudaMemcpyDeviceToHost, stream));
+        }
+        CUCO_CUDA_TRY(cudaStreamSynchronize(stream));
+        a.size_ -= removed[0];
+        if (two) { b.size_ -= removed[1]; }
+        size_ -= removed[0] + removed[1];
+        return;
+      }
+    }
+  }
+#endif
 
   // zero out submap success counters
   for (std::size_t i = 0; i < submaps_.size(); ++i) {
@@ -269,6 +316,27 @@ void dynamic_map<Key, Value, Scope, Allocator>::find(InputIt first,
   auto constexpr tile_size  = 4;
 
   auto const num_keys  = std::distance(first, last);
+  if (num_keys == 0) { return; }
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  namespace packed = detail::dynamic_gfx938;
+  if constexpr (packed::supports_packed_probe<Key, Value, Hash, KeyEqual, Scope>) {
+    if (submaps_.size() <= 2) {
+      bool const two = submaps_.size() == 2;
+      auto& a = *submaps_[0];
+      auto& b = *submaps_[two ? 1 : 0];
+      if (packed::supports_extent(a.get_capacity()) && packed::supports_extent(b.get_capacity())) {
+        atomic_ctr_type* const none = nullptr;
+        packed::query<false><<<packed::packed_grid(num_keys), packed::block_size, 0, stream>>>(
+          first, num_keys, output_begin, a.get_device_view(), b.get_device_view(),
+          packed::slot_extent{static_cast<std::uint32_t>(a.get_capacity())},
+          packed::slot_extent{static_cast<std::uint32_t>(b.get_capacity())}, two, hash,
+          empty_key_sentinel_, erased_key_sentinel_, empty_value_sentinel_, none, none);
+        CUCO_CUDA_TRY(cudaDeviceSynchronize());
+        return;
+      }
+    }
+  }
+#endif
   auto const grid_size = (tile_size * num_keys + stride * block_size - 1) / (stride * block_size);
 
   detail::find<block_size, tile_size, Value><<<grid_size, block_size, 0, stream>>>(

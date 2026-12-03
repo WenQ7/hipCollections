@@ -151,6 +151,7 @@ add_library(cuco::cuco ALIAS cuco)
 # Select these host-side dispatch paths only for a single-architecture gfx938 build.
 if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
   target_compile_definitions(cuco INTERFACE CUCO_GFX938_GRID_LIMIT=1
+                                            CUCO_GFX938_DYNAMIC_MAP=1
                                             CUCO_GFX938_BLOOM_COVERAGE=1
                                             CUCO_GFX938_MULTIMAP_INSERT=1
                                             CUCO_GFX938_MULTIMAP_RETRIEVE=1

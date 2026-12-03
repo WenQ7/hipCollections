@@ -1,0 +1,160 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include <cuco/detail/dynamic_map_kernels.cuh>
+#include <cuco/hash_functions.cuh>
+#include <cuco/pair.cuh>
+
+#include <cuda/atomic>
+#include <cuda/std/bit>
+#include <cuda/std/__algorithm/min.h>
+#include <cuda/std/functional>
+#include <cuda/std/type_traits>
+
+#include <cstdint>
+#include <cstddef>
+
+namespace cuco::detail::dynamic_gfx938 {
+
+inline constexpr int probe_width = 4;
+inline constexpr int block_size  = 256;
+inline constexpr int max_blocks  = 32768;
+
+template <class Key, class Value, class Hash, class Equal, cuda::thread_scope Scope>
+inline constexpr bool supports_packed_probe =
+  cuda::std::is_same_v<Key, std::int32_t> &&
+  cuda::std::is_same_v<Value, std::int32_t> &&
+  cuda::std::is_same_v<Hash, cuco::default_hash_function<std::int32_t>> &&
+  cuda::std::is_same_v<Equal, cuda::std::equal_to<std::int32_t>> &&
+  Scope == cuda::thread_scope_device;
+
+inline constexpr bool supports_extent(std::size_t size)
+{
+  // The legacy cooperative probe advances a 32-bit slot index before taking the remainder.
+  return size >= probe_width && size <= UINT32_MAX - probe_width;
+}
+
+struct slot_extent {
+  explicit slot_extent(std::uint32_t slots)
+    : size{slots}, reciprocal{static_cast<std::uint32_t>((std::uint64_t{1} << 32) / slots)}
+  {
+  }
+
+  __device__ std::uint32_t initial(std::uint32_t hash) const
+  {
+    // The high product is the quotient or one less.
+    auto const r = hash - __umulhi(hash, reciprocal) * size;
+    return r >= size ? r - size : r;
+  }
+
+  __device__ std::uint32_t advance(std::uint32_t slot) const
+  {
+    auto const wrap = size - probe_width;
+    return slot >= wrap ? slot - wrap : slot + probe_width;
+  }
+
+  std::uint32_t size;
+  std::uint32_t reciprocal;
+};
+
+using slot_bits   = std::uint64_t;
+using slot_value  = cuco::pair<std::int32_t, std::int32_t>;
+using slot_atomic = cuda::atomic_ref<slot_bits, cuda::thread_scope_device>;
+
+struct probe_hit {
+  slot_bits* slot{};
+  slot_bits bits{};
+  int owner{-1};
+
+  __device__ explicit operator bool() const { return owner >= 0; }
+};
+
+template <class Tile, class View>
+__device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint32_t hash,
+                           std::int32_t key, std::int32_t empty)
+{
+  using storage_slot = cuda::std::remove_cv_t<cuda::std::remove_pointer_t<decltype(view.get_slots())>>;
+  static_assert(sizeof(storage_slot) == sizeof(slot_bits));
+  static_assert(alignof(storage_slot) >= slot_atomic::required_alignment);
+  // Legacy INT32 maps publish keys and values together with a packed CAS.
+  auto* slots = reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
+  auto index  = extent.initial(hash + tile.thread_rank());
+  while (true) {
+    auto* address = slots + index;
+    auto const bits = slot_atomic{*address}.load(cuda::memory_order_relaxed);
+    auto const stored = cuda::std::bit_cast<slot_value>(bits);
+    auto const matched = tile.ballot(stored.first != empty && stored.first == key);
+    if (matched) { return {address, bits, __ffs(static_cast<int>(matched)) - 1}; }
+    if (tile.any(stored.first == empty)) { return {}; }
+    index = extent.advance(index);
+  }
+}
+
+template <bool Erase, class InputIt, class OutputIt, class View, class Hash, class Counter>
+CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t n, OutputIt output,
+                                                     View a, View b, slot_extent a_extent,
+                                                     slot_extent b_extent, bool two, Hash hash,
+                                                     std::int32_t empty, std::int32_t erased,
+                                                     std::int32_t miss, Counter* a_count,
+                                                     Counter* b_count)
+{
+  auto const tile = cooperative_groups::tiled_partition<probe_width>(
+    cooperative_groups::this_thread_block());
+  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) / probe_width;
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size / probe_width;
+  std::uint64_t removed = 0;
+
+  for (auto i = start; i < n; i += stride) {
+    auto const key = static_cast<std::int32_t>(*(first + i));
+    auto const h = hash(key);
+    auto const valid = key != empty && key != erased;
+    auto hit = valid ? probe(tile, a, a_extent, h, key, empty) : probe_hit{};
+    if constexpr (Erase) {
+      auto const tombstone = cuda::std::bit_cast<slot_bits>(slot_value{erased, miss});
+      bool removed_first = false;
+      if (hit && tile.thread_rank() == static_cast<unsigned>(hit.owner)) {
+        removed_first = slot_atomic{*hit.slot}.compare_exchange_strong(
+          hit.bits, tombstone, cuda::memory_order_relaxed);
+        removed += removed_first;
+      }
+      if (two && valid && !tile.any(removed_first)) {
+        hit = probe(tile, b, b_extent, h, key, empty);
+        if (hit && tile.thread_rank() == static_cast<unsigned>(hit.owner)) {
+          if (slot_atomic{*hit.slot}.compare_exchange_strong(
+                hit.bits, tombstone, cuda::memory_order_relaxed)) {
+            removed += std::uint64_t{1} << 32;
+          }
+        }
+      }
+    } else {
+      if (!hit && two && valid) { hit = probe(tile, b, b_extent, h, key, empty); }
+      auto const value = hit ? tile.shfl(cuda::std::bit_cast<slot_value>(hit.bits).second, hit.owner)
+                             : miss;
+      if (tile.thread_rank() == 0) { *(output + i) = value; }
+    }
+  }
+
+  if constexpr (Erase) {
+    // The launch admits at most UINT32_MAX queries, so the two counters sum independently.
+    using reducer = cub::BlockReduce<std::uint64_t, block_size>;
+    __shared__ typename reducer::TempStorage scratch;
+    auto const total = reducer(scratch).Sum(removed);
+    if (threadIdx.x == 0) {
+      auto const low  = static_cast<std::uint32_t>(total);
+      auto const high = static_cast<std::uint32_t>(total >> 32);
+      if (low) { a_count->fetch_add(low, cuda::memory_order_relaxed); }
+      if (two && high) { b_count->fetch_add(high, cuda::memory_order_relaxed); }
+    }
+  }
+}
+
+inline int packed_grid(std::int64_t n)
+{
+  auto const tiles_per_block = block_size / probe_width;
+  auto const blocks = (n + tiles_per_block - 1) / tiles_per_block;
+  return static_cast<int>(cuda::std::min<std::int64_t>(blocks, max_blocks));
+}
+
+}  // namespace cuco::detail::dynamic_gfx938
