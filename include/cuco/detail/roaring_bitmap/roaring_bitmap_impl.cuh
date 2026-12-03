@@ -399,6 +399,11 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
         bucket_key > metadata.last_bucket_key) {
       return false;
     }
+    // Portable Roaring64 stores a 32-bit bucket count and strictly increasing bucket keys.
+    if (metadata.last_bucket_key - metadata.first_bucket_key == right - 1) {
+      auto const index = bucket_key - metadata.first_bucket_key;
+      return bucket_type{storage_ref_.buckets()[index].second}.contains(bucket_value);
+    }
 #if defined(__gfx938__)
     // Dense, zero-based bucket keys can be located directly. Gaps use the normal search.
     if (bucket_key < right && storage_ref_.buckets()[bucket_key].first == bucket_key) {
