@@ -662,7 +662,7 @@ class bloom_filter_impl {
   }
 #endif
 
-  template <class CG, class ProbeKey>
+  template <bool UseTileSize = false, class CG, class ProbeKey>
   [[nodiscard]] __device__ bool contains(CG group, ProbeKey const& key) const
   {
     constexpr auto num_threads = tile_size_v<CG>;
@@ -671,8 +671,8 @@ class bloom_filter_impl {
         return layout_type::contains_words_per_thread;
       } else {
         constexpr auto optimal_threads =
-          (num_threads == 4 && words_per_block == 8 && sizeof(word_type) == 4)
-            ? 4 : contains_optimal_cg_size();
+          (UseTileSize || (num_threads == 4 && words_per_block == 8 && sizeof(word_type) == 4))
+            ? num_threads : contains_optimal_cg_size();
         return words_per_block / optimal_threads;
       }
     }();
@@ -763,6 +763,24 @@ class bloom_filter_impl {
     auto const num_keys = cuco::detail::distance(first, last);
     if (num_keys == 0) { return; }
 
+#if defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY
+    // On gfx938, wider reads help once the filter's working set grows beyond the
+    // cache-friendly range. Keep the smaller grid for short batches and small filters.
+    constexpr auto blocks_per_l2 = (8u << 20) / (words_per_block * sizeof(word_type));
+    auto const filter_blocks = static_cast<cuda::std::size_t>(num_blocks_);
+    if constexpr (!has_configured_layout && words_per_block == 8 && sizeof(word_type) == 4) {
+      if (num_keys >= (1u << 16) && filter_blocks >= 7 * blocks_per_l2) {
+        constexpr auto threads = cuco::detail::default_block_size();
+        auto const grid = cuco::detail::grid_size(num_keys, 2, cuco::detail::default_stride(), threads);
+        if (grid <= UINT32_MAX / threads) {
+          detail::bloom_filter_ns::contains_if_n<2, threads, true>
+            <<<grid, threads, 0, stream.get()>>>(first, num_keys, stencil, pred, output_begin, *this);
+          return;
+        }
+      }
+    }
+#endif
+
     // Use four readers per 32-byte block once the filter spans at least 128 MiB.
     if constexpr (!has_configured_layout && words_per_block == 8 && sizeof(word_type) == 4) {
       if (static_cast<cuda::std::size_t>(num_blocks_) >= (1u << 22)) {
@@ -779,8 +797,15 @@ class bloom_filter_impl {
     auto const full_grid =
       cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
 
-    auto const grid_size = words_per_block == 8 && sizeof(word_type) == 4
-                             ? cuco::detail::bulk_grid_limit_gfx938(full_grid) : full_grid;
+    auto grid_size = words_per_block == 8 && sizeof(word_type) == 4
+                       ? cuco::detail::bulk_grid_limit_gfx938(full_grid) : full_grid;
+#if defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY
+    if constexpr (!has_configured_layout && words_per_block == 8 && sizeof(word_type) == 4) {
+      if (filter_blocks >= 5 * blocks_per_l2) {
+        grid_size = cuda::std::min<cuco::detail::index_type>(full_grid, 65536);
+      }
+    }
+#endif
 
     detail::bloom_filter_ns::contains_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
