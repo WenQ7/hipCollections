@@ -358,7 +358,8 @@ std::pair<KeyOut, ValueOut> dynamic_map<Key, Value, Scope, Allocator>::retrieve_
     for (auto const& submap : submaps_) {
       if (submap->get_size() == 0) { continue; }
       auto const slots = submap->get_capacity();
-      auto const blocks = std::min<std::size_t>((slots - 1) / packed::block_size + 1, packed::max_blocks);
+      auto const blocks =
+        std::min<std::size_t>((slots - 1) / packed::gather_tile_size + 1, packed::max_blocks);
       packed::gather<<<blocks, packed::block_size, 0, stream>>>(
         submap->get_device_view(), slots, keys_out, values_out, counter.data(),
         empty_key_sentinel_, erased_key_sentinel_);

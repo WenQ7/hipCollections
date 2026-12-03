@@ -21,6 +21,8 @@ namespace cuco::detail::dynamic_gfx938 {
 inline constexpr int probe_width = 4;
 inline constexpr int block_size  = 256;
 inline constexpr int max_blocks  = 32768;
+inline constexpr int gather_items_per_thread = 2;
+inline constexpr int gather_tile_size = block_size * gather_items_per_thread;
 
 template <class Key, class Value, class Hash, class Equal, cuda::thread_scope Scope>
 inline constexpr bool supports_packed_probe =
@@ -162,26 +164,34 @@ CUCO_KERNEL __launch_bounds__(block_size) void gather(View view, std::size_t n, 
   using scan = cub::BlockScan<unsigned, block_size>;
   __shared__ typename scan::TempStorage scratch;
   __shared__ std::size_t begin;
-  auto const stride = static_cast<std::size_t>(gridDim.x) * block_size;
-  auto const rank = threadIdx.x;
+  auto const stride = static_cast<std::size_t>(gridDim.x) * gather_tile_size;
   using storage_slot = cuda::std::remove_cv_t<cuda::std::remove_pointer_t<decltype(view.get_slots())>>;
   auto* slots = reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
-  for (auto base = static_cast<std::size_t>(blockIdx.x) * block_size; base < n; base += stride) {
-    auto const index = base + rank;
-    slot_value value{empty, 0};
-    if (index < n) {
-      value = cuda::std::bit_cast<slot_value>(slot_atomic{slots[index]}.load(cuda::memory_order_relaxed));
+  for (auto base = static_cast<std::size_t>(blockIdx.x) * gather_tile_size; base < n; base += stride) {
+    slot_value local[gather_items_per_thread];
+    unsigned occupied[gather_items_per_thread];
+    unsigned offsets[gather_items_per_thread];
+    #pragma unroll
+    for (int i = 0; i < gather_items_per_thread; ++i) {
+      auto const index = base + threadIdx.x * gather_items_per_thread + i;
+      local[i] = index < n
+                   ? cuda::std::bit_cast<slot_value>(
+                       slot_atomic{slots[index]}.load(cuda::memory_order_relaxed))
+                   : slot_value{empty, 0};
+      occupied[i] = local[i].first != empty && local[i].first != erased;
     }
-    bool const occupied = value.first != empty && value.first != erased;
-    unsigned offset, count;
-    scan(scratch).ExclusiveSum(static_cast<unsigned>(occupied), offset, count);
-    if (rank == 0 && count != 0) {
+    unsigned count;
+    scan(scratch).ExclusiveSum(occupied, offsets, count);
+    if (threadIdx.x == 0 && count != 0) {
       begin = counter->fetch_add(count, cuda::memory_order_relaxed);
     }
     __syncthreads();
-    if (occupied) {
-      keys[begin + offset] = value.first;
-      values[begin + offset] = value.second;
+    #pragma unroll
+    for (int i = 0; i < gather_items_per_thread; ++i) {
+      if (occupied[i]) {
+        keys[begin + offsets[i]] = local[i].first;
+        values[begin + offsets[i]] = local[i].second;
+      }
     }
     __syncthreads();
   }
