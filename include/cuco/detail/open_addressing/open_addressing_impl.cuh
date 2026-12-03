@@ -642,6 +642,16 @@ class open_addressing_impl {
     constexpr auto block_size = 256;
     auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
 
+#if defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+    if constexpr (detail::open_addressing_ns::bulk_find_payload_enabled<Ref>) {
+      auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+      detail::open_addressing_ns::find_paired_if_n<cg_size, block_size>
+        <<<blocks, block_size, 0, stream.get()>>>(
+          first, num_keys, stencil, pred, output_begin, container_ref);
+      return;
+    }
+#endif
+
     detail::open_addressing_ns::find_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
         first, num_keys, stencil, pred, output_begin, container_ref);
