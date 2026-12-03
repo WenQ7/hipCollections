@@ -63,6 +63,7 @@
 #include <hip_extensions/hip_cooperative_groups/hip_cooperative_groups_reduce.hpp>
 #endif
 
+#include <cstdint>
 #include <vector>
 
 namespace cuco::detail {
@@ -181,13 +182,8 @@ class hyperloglog_impl {
   template <bool CheckRegister = false>
   __device__ constexpr void add(T const& item) noexcept
   {
-    constexpr auto hash_bits = cuda::std::numeric_limits<hash_value_type>::digits;
-    auto const h             = this->hash_(item);
-    auto const reg           = static_cast<int>(h >> (hash_bits - this->precision_));
-    auto const w_padding = hash_value_type{1} << static_cast<hash_value_type>(this->precision_ - 1);
-    auto const zeroes = cuda::std::countl_zero((h << this->precision_) | w_padding) + 1;  // __clz
-
-    this->update_max<CheckRegister>(reg, zeroes);
+    auto const [index, rank] = register_for(item);
+    this->update_max<CheckRegister>(index, rank);
   }
 
   /**
@@ -208,49 +204,61 @@ class hyperloglog_impl {
     if (num_items == 0) { return; }
 
     auto const shmem_bytes = sketch_bytes();
-    auto launch_shared = [&](auto thread_limit) {
+    auto launch_shared = [&](auto thread_limit, auto pack_registers) {
       constexpr int threads = decltype(thread_limit)::value;
+      constexpr bool packed = decltype(pack_registers)::value;
+      auto const scratch_bytes = packed ? shmem_bytes / sizeof(register_type) : shmem_bytes;
+      auto try_launch = [&](void const* kernel, auto input) {
+        if (!this->try_reserve_shmem(kernel, scratch_bytes)) { return false; }
+        int grid_size = 0;
+        int block_size = threads;
+        if constexpr (packed) {
+          int device = 0, multiprocessors = 0, resident_blocks = 0;
+          CUCO_CUDA_TRY(hipGetDevice(&device));
+          CUCO_CUDA_TRY(hipDeviceGetAttribute(
+            &multiprocessors, hipDeviceAttributeMultiprocessorCount, device));
+          CUCO_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident_blocks, kernel, threads, scratch_bytes));
+          if (resident_blocks == 0) { return false; }
+          grid_size = multiprocessors * resident_blocks;
+        } else {
+          CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(
+            &grid_size, &block_size, kernel, scratch_bytes, threads));
+        }
+        void* args[] = {&input, (void*)(&num_items), static_cast<void*>(this)};
+        CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, scratch_bytes, stream.get()));
+        return true;
+      };
+
       void const* kernel = nullptr;
       if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
         auto const ptr = thrust::raw_pointer_cast(&first[0]);
+        constexpr auto vector_bytes = packed ? 16 : 32;
         auto const alignment =
-          1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | 32);
+          1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | vector_bytes);
         switch (alignment / sizeof(value_type)) {
           case 2:
             kernel = reinterpret_cast<void const*>(
-              cuco::hyperloglog_ns::detail::add_shmem_vectorized<2, hyperloglog_impl, threads>);
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<2, hyperloglog_impl, threads, packed>);
             break;
           case 4:
             kernel = reinterpret_cast<void const*>(
-              cuco::hyperloglog_ns::detail::add_shmem_vectorized<4, hyperloglog_impl, threads>);
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<4, hyperloglog_impl, threads, packed>);
             break;
           case 8:
             kernel = reinterpret_cast<void const*>(
-              cuco::hyperloglog_ns::detail::add_shmem_vectorized<8, hyperloglog_impl, threads>);
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<8, hyperloglog_impl, threads, packed>);
             break;
           case 16:
             kernel = reinterpret_cast<void const*>(
-              cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl, threads>);
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl, threads, packed>);
             break;
         }
-        if (kernel != nullptr && this->try_reserve_shmem(kernel, shmem_bytes)) {
-          int grid_size = 0, block_size = 0;
-          CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(
-            &grid_size, &block_size, kernel, shmem_bytes, threads));
-          void* args[] = {(void*)(&ptr), (void*)(&num_items), static_cast<void*>(this)};
-          CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, shmem_bytes, stream.get()));
-          return true;
-        }
+        if (kernel != nullptr && try_launch(kernel, ptr)) { return true; }
       }
       kernel = reinterpret_cast<void const*>(
-        cuco::hyperloglog_ns::detail::add_shmem<InputIt, hyperloglog_impl, threads>);
-      if (!this->try_reserve_shmem(kernel, shmem_bytes)) { return false; }
-      int grid_size = 0, block_size = 0;
-      CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(
-        &grid_size, &block_size, kernel, shmem_bytes, threads));
-      void* args[] = {(void*)(&first), (void*)(&num_items), static_cast<void*>(this)};
-      CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, shmem_bytes, stream.get()));
-      return true;
+        cuco::hyperloglog_ns::detail::add_shmem<InputIt, hyperloglog_impl, threads, packed>);
+      return try_launch(kernel, first);
     };
 
 #if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
@@ -263,10 +271,27 @@ class hyperloglog_impl {
     auto const local_budget = static_cast<std::size_t>(shared_per_cu);
     if (max_threads >= 1024 && shared_per_cu > 0 && shmem_bytes > local_budget / 4 &&
         shmem_bytes <= local_budget) {
-      if (launch_shared(cuda::std::integral_constant<int, 1024>{})) { return; }
+      if (launch_shared(cuda::std::integral_constant<int, 1024>{}, cuda::std::false_type{})) {
+        return;
+      }
     } else
 #endif
-    if (launch_shared(cuda::std::integral_constant<int, 256>{})) { return; }
+    if (launch_shared(cuda::std::integral_constant<int, 256>{}, cuda::std::false_type{})) { return; }
+
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+    if constexpr (cuda::std::numeric_limits<hash_value_type>::digits <= 255) {
+      auto const registers = shmem_bytes / sizeof(register_type);
+      // Packing reduces LDS usage but adds update work. Use it only after the
+      // native register layout cannot fit and the batch amortizes the setup.
+      constexpr auto items_per_register = 128;
+      if (max_threads >= 1024 && shared_per_cu > 0 && registers <= local_budget &&
+          static_cast<std::size_t>(num_items) >= items_per_register * registers) {
+        if (launch_shared(cuda::std::integral_constant<int, 1024>{}, cuda::std::true_type{})) {
+          return;
+        }
+      }
+    }
+#endif
 
     auto const kernel = reinterpret_cast<void const*>(
       cuco::hyperloglog_ns::detail::add_gmem<InputIt, hyperloglog_impl>);
@@ -499,7 +524,7 @@ class hyperloglog_impl {
     int thread_zeroes  = 0;
     for (int i = group.thread_rank(); i < static_cast<int>(this->sketch_.size()); i += group.size()) {
       auto const reg = this->sketch_[i];
-      thread_sum += fp_type{1} / static_cast<fp_type>(1ull << reg);
+      thread_sum += register_weight(reg);
       thread_zeroes += reg == 0;
     }
 
@@ -567,7 +592,7 @@ class hyperloglog_impl {
 
     // geometric mean computation + count registers with 0s
     for (auto const reg : host_sketch) {
-      sum += fp_type{1} / static_cast<fp_type>(1ull << reg);
+      sum += register_weight(reg);
       zeroes += reg == 0;
     }
 
@@ -677,6 +702,28 @@ class hyperloglog_impl {
   }
 
  private:
+  template <class>
+  friend class cuco::hyperloglog_ns::detail::packed_local_sketch;
+
+  __device__ constexpr auto register_for(T const& item) const noexcept
+  {
+    auto const hash = hash_(item);
+    constexpr auto hash_bits = cuda::std::numeric_limits<hash_value_type>::digits;
+    auto const index = static_cast<int>(hash >> (hash_bits - precision_));
+    auto const padding = hash_value_type{1} << (precision_ - 1);
+    return cuda::std::pair{index, cuda::std::countl_zero((hash << precision_) | padding) + 1};
+  }
+
+  __host__ __device__ static constexpr fp_type register_weight(register_type rank) noexcept
+  {
+    // A valid rank is bounded by the width of the hash. Its reciprocal power
+    // of two is an exact binary64 value with no fraction bits.
+    static_assert(cuda::std::numeric_limits<fp_type>::is_iec559);
+    static_assert(cuda::std::numeric_limits<hash_value_type>::digits <= 1022);
+    auto const exponent = static_cast<std::uint64_t>(1023 - rank);
+    return cuda::std::bit_cast<fp_type>(exponent << 52);
+  }
+
   /**
    * @brief Atomically updates the register at position `i` with `max(reg[i], value)`.
    *
