@@ -141,17 +141,25 @@ class roaring_bitmap_builder {
 
     std::uint32_t containers{};
     std::uint32_t data_bytes{};
+    std::uint32_t first_key{};
+    std::uint32_t last_key{};
     CUCO_CUDA_TRY(cudaMemcpyAsync(&containers, ranks + buckets, sizeof(containers),
                                 cudaMemcpyDeviceToHost, stream.get()));
     CUCO_CUDA_TRY(cudaMemcpyAsync(&data_bytes, offsets + buckets, sizeof(data_bytes),
                                 cudaMemcpyDeviceToHost, stream.get()));
+    CUCO_CUDA_TRY(cudaMemcpyAsync(&first_key, keys, sizeof(first_key),
+                                cudaMemcpyDeviceToHost, stream.get()));
+    CUCO_CUDA_TRY(cudaMemcpyAsync(&last_key, keys + count - 1, sizeof(last_key),
+                                cudaMemcpyDeviceToHost, stream.get()));
     stream.wait();
-    metadata_.num_keys          = count;
-    metadata_.num_containers    = containers;
-    metadata_.key_cards         = 8;
-    metadata_.container_offsets = 8 + 4 * containers;
-    metadata_.size_bytes        = 8 + 8 * containers + data_bytes;
-    metadata_.valid             = true;
+    metadata_.num_keys            = count;
+    metadata_.num_containers      = containers;
+    metadata_.first_container_key = static_cast<std::uint16_t>(first_key >> 16);
+    metadata_.last_container_key  = static_cast<std::uint16_t>(last_key >> 16);
+    metadata_.key_cards           = 8;
+    metadata_.container_offsets   = 8 + 4 * containers;
+    metadata_.size_bytes          = 8 + 8 * containers + data_bytes;
+    metadata_.valid               = true;
   }
 
   [[nodiscard]] metadata_type const& metadata() const noexcept { return metadata_; }
