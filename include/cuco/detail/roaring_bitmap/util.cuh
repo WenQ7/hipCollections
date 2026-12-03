@@ -78,6 +78,9 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
   cuda::std::uint32_t container_offsets = 0;
   /// Number of containers in the bitmap
   cuda::std::int32_t num_containers = 0;
+  /// Inclusive bounds of the sorted container keys.
+  cuda::std::uint16_t first_container_key = 0;
+  cuda::std::uint16_t last_container_key = 0xffff;
   /// Whether the bitmap contains run containers
   bool has_run = false;
   /// Whether the metadata is valid
@@ -164,6 +167,11 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
       return;
     }
 
+    auto const* first_key = bitmap + key_cards;
+    auto const* last_key = first_key + (num_containers - 1) * 2 * sizeof(cuda::std::uint16_t);
+    first_container_key = misaligned_load<cuda::std::uint16_t>(first_key);
+    last_container_key = misaligned_load<cuda::std::uint16_t>(last_key);
+
     cuda::std::uint32_t card = 0;
     for (cuda::std::int32_t i = 0; i < num_containers; i++) {
       cuda::std::byte const* card_ptr =
@@ -210,6 +218,9 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
   cuda::std::size_t size_bytes = 0;
   /// Number of keys/elements in the bitmap
   cuda::std::size_t num_keys = 0;
+  /// Inclusive bounds of the sorted bucket keys.
+  cuda::std::uint32_t first_bucket_key = 0;
+  cuda::std::uint32_t last_bucket_key = 0xffffffffu;
   /// Whether the metadata is valid
   bool valid = false;
 
@@ -261,6 +272,8 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
     for (cuda::std::size_t i = 0; i < num_buckets; ++i) {
       cuda::std::uint32_t bucket_key;
       cuda::std::memcpy(&bucket_key, bitmap_ptr + byte_offset, sizeof(cuda::std::uint32_t));
+      if (i == 0) { first_bucket_key = bucket_key; }
+      last_bucket_key = bucket_key;
       byte_offset += sizeof(cuda::std::uint32_t);  // skip bucket key
       roaring_bitmap_metadata<cuda::std::uint32_t> bucket_meta{bitmap_ptr + byte_offset};
       if (!bucket_meta.valid) {
@@ -288,6 +301,10 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
     byte_offset += sizeof(cuda::std::uint64_t);  // skip num_buckets
 
     for (cuda::std::size_t i = 0; i < num_buckets; ++i) {
+      cuda::std::uint32_t bucket_key;
+      cuda::std::memcpy(&bucket_key, bitmap_ptr + byte_offset, sizeof(bucket_key));
+      if (i == 0) { first_bucket_key = bucket_key; }
+      last_bucket_key = bucket_key;
       byte_offset += sizeof(cuda::std::uint32_t);  // skip bucket key
       roaring_bitmap_metadata<cuda::std::uint32_t> bucket_meta{bitmap_ptr + byte_offset};
       if (!bucket_meta.valid) {
