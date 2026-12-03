@@ -107,6 +107,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add_if_n(
 
 template <int32_t CGSize,
           int32_t BlockSize,
+          bool UseTileSize = false,
           class InputIt,
           class StencilIt,
           class Predicate,
@@ -137,7 +138,8 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
     auto const tile = cg::tiled_partition<CGSize, cg::thread_block>(cg::this_thread_block());
     while (idx < n) {
       typename cuda::std::iterator_traits<InputIt>::value_type const& key = *(first + idx);
-      auto const found = pred(*(stencil + idx)) ? ref.contains(tile, key) : false;
+      auto const found =
+        pred(*(stencil + idx)) ? ref.template contains<UseTileSize>(tile, key) : false;
       if (tile.thread_rank() == 0) { *(out + idx) = found; }
       idx += loop_stride;
     }
