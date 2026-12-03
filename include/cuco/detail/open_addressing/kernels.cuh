@@ -721,6 +721,40 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void count(InputIt first,
   if (threadIdx.x == 0) { count->fetch_add(block_count, cuda::std::memory_order_relaxed); }
 }
 
+template <bool IsOuter, int CGSize, int BlockSize, class InputIt, class AtomicT, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void count_paired(
+  InputIt first, cuco::detail::index_type n, AtomicT* count, Ref ref)
+{
+  using size_type = typename Ref::size_type;
+  using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
+  using reducer = cub::BlockReduce<size_type, BlockSize>;
+  __shared__ typename reducer::TempStorage scratch;
+  auto const block = cooperative_groups::this_thread_block();
+  auto const tile =
+    cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(block);
+  constexpr auto tiles_per_block = BlockSize / CGSize;
+  auto const stride = cuco::detail::grid_stride() / CGSize * 2;
+  auto const block_start = static_cast<cuco::detail::index_type>(blockIdx.x) * tiles_per_block * 2;
+  auto const outer_count = [&](size_type value) -> size_type {
+    if constexpr (IsOuter) { return value + (tile.all(value == 0) && tile.thread_rank() == 0); }
+    return value;
+  };
+  size_type local{};
+  for (auto i = block_start + threadIdx.x / CGSize; i < n; i += stride) {
+    auto const j = i + tiles_per_block;
+    probe_key const a = *(first + i);
+    if (j < n) {
+      probe_key const b = *(first + j);
+      auto const [first_count, second_count] = ref.count_pair(tile, a, b);
+      local += outer_count(first_count) + outer_count(second_count);
+    } else {
+      local += outer_count(ref.count(tile, a));
+    }
+  }
+  auto const block_count = reducer(scratch).Sum(local);
+  if (threadIdx.x == 0) { count->fetch_add(block_count, cuda::std::memory_order_relaxed); }
+}
+
 /**
  * @brief Counts the occurrences of each key in `[first, last)` contained in the container
  * and stores the counts in the output array.

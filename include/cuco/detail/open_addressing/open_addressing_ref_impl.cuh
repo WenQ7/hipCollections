@@ -860,14 +860,24 @@ class open_addressing_ref_impl {
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, ProbeKey first, ProbeKey second)
     const noexcept
   {
+    auto a = probing_scheme_.template make_iterator<bucket_size>(group, first, storage_ref_.extent());
+    auto b = probing_scheme_.template make_iterator<bucket_size>(group, second, storage_ref_.extent());
+    auto const [first_bucket, second_bucket] = load_lookup_bucket_pair(*a, *b);
+    return {contains_loaded(group, first, a, first_bucket),
+            contains_loaded(group, second, b, second_bucket)};
+  }
+
+ private:
+  template <class Index>
+  [[nodiscard]] __device__ cuda::std::pair<bucket_type, bucket_type> load_lookup_bucket_pair(
+    Index first, Index second) const noexcept
+  {
     static_assert(sizeof(bucket_type) == 4 || sizeof(bucket_type) == 8);
     using packed_type =
       cuda::std::conditional_t<sizeof(bucket_type) == 4, cuda::std::uint32_t, cuda::std::uint64_t>;
-    auto a = probing_scheme_.template make_iterator<bucket_size>(group, first, storage_ref_.extent());
-    auto b = probing_scheme_.template make_iterator<bucket_size>(group, second, storage_ref_.extent());
     packed_type first_bits, second_bits;
-    __builtin_memcpy(&first_bits, this->get_slot_ptr(*a, 0), sizeof(first_bits));
-    __builtin_memcpy(&second_bits, this->get_slot_ptr(*b, 0), sizeof(second_bits));
+    __builtin_memcpy(&first_bits, this->get_slot_ptr(first, 0), sizeof(first_bits));
+    __builtin_memcpy(&second_bits, this->get_slot_ptr(second, 0), sizeof(second_bits));
 #if defined(__HIP_DEVICE_COMPILE__)
     // Keep both independent loads ahead of the probe chains.
     asm volatile("" : "+v"(first_bits), "+v"(second_bits));
@@ -875,11 +885,9 @@ class open_addressing_ref_impl {
     bucket_type first_bucket, second_bucket;
     __builtin_memcpy(&first_bucket, &first_bits, sizeof(first_bits));
     __builtin_memcpy(&second_bucket, &second_bits, sizeof(second_bits));
-    return {contains_loaded(group, first, a, first_bucket),
-            contains_loaded(group, second, b, second_bucket)};
+    return {first_bucket, second_bucket};
   }
 
- private:
   template <class ProbeKey, class ParentCG, class ProbeIterator>
   [[nodiscard]] __device__ bool contains_loaded(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
@@ -1153,11 +1161,36 @@ class open_addressing_ref_impl {
   {
     auto probing_iter =
       probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
+    return count_loaded(group, key, probing_iter, storage_ref_[*probing_iter]);
+  }
+
+  template <typename ProbeKey, typename ParentCG>
+  [[nodiscard]] __device__ cuda::std::pair<size_type, size_type> count_pair(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey first_key,
+    ProbeKey second_key) const noexcept
+  {
+    auto first =
+      probing_scheme_.template make_iterator<bucket_size>(group, first_key, storage_ref_.extent());
+    auto second =
+      probing_scheme_.template make_iterator<bucket_size>(group, second_key, storage_ref_.extent());
+    auto const [first_bucket, second_bucket] = load_lookup_bucket_pair(*first, *second);
+    return {count_loaded(group, first_key, first, first_bucket),
+            count_loaded(group, second_key, second, second_bucket)};
+  }
+
+ private:
+  template <typename ProbeKey, typename ParentCG, typename ProbeIterator>
+  [[nodiscard]] __device__ size_type count_loaded(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    ProbeKey key,
+    ProbeIterator probing_iter,
+    bucket_type bucket_slots) const noexcept
+  {
     auto const init_idx = *probing_iter;
     size_type count     = 0;
 
     while (true) {
-      auto const bucket_slots                = storage_ref_[*probing_iter];
       cuda::std::int32_t equals[bucket_size] = {0};
       bool empty_found                       = false;
 
@@ -1174,8 +1207,11 @@ class open_addressing_ref_impl {
 
       ++probing_iter;
       if (*probing_iter == init_idx) { return count; }
+      bucket_slots = storage_ref_[*probing_iter];
     }
   }
+
+ public:
 
   /**
    * @brief Retrieves all the slots corresponding to all keys in the range `[input_probe_begin,
