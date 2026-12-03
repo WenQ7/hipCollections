@@ -315,3 +315,47 @@ TEST_CASE("Roaring64 lookup checks the inner bounds of the first and last bucket
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
   }
 }
+
+TEST_CASE("Roaring lookup finds the last high key in a sparse directory", "[roaring_bitmap]")
+{
+  using cuda::std::byte;
+  using cuda::std::uint32_t;
+
+  constexpr uint32_t count = 48;
+  constexpr uint32_t first = 65535 - 3 * (count - 1);
+  std::vector<byte> bytes;
+  auto append = [&](uint32_t value, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) {
+      bytes.push_back(static_cast<byte>(value & 255));
+      value >>= 8;
+    }
+  };
+  append(12346, 4);
+  append(count, 4);
+  for (uint32_t i = 0; i < count; ++i) {
+    append(first + 3 * i, 2);
+    append(0, 2);
+  }
+  for (uint32_t i = 0; i < count; ++i) { append(8 + count * 8 + 2 * i, 4); }
+  for (uint32_t i = 0; i < count; ++i) { append(i, 2); }
+
+  std::vector<uint32_t> queries;
+  std::vector<bool> expected;
+  auto add = [&](uint32_t upper, uint32_t lower, bool present) {
+    queries.push_back((upper << 16) | lower);
+    expected.push_back(present);
+  };
+  add(first - 1, 0, false);
+  for (uint32_t i = 0; i < count; ++i) {
+    auto const upper = first + 3 * i;
+    add(upper, i, true);
+    add(upper, i + 1, false);
+    if (i + 1 < count) { add(upper + 1, i, false); }
+  }
+  cuco::experimental::roaring_bitmap<uint32_t> bitmap{bytes.data()};
+  thrust::device_vector<uint32_t> input(queries.begin(), queries.end());
+  thrust::device_vector<bool> output(queries.size());
+  bitmap.contains(input.begin(), input.end(), output.begin());
+  thrust::host_vector<bool> actual = output;
+  REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+}
