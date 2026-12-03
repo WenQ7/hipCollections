@@ -273,6 +273,24 @@ struct contains_functor {
   }
 };
 
+template <class Policy, class = void>
+struct bloom_filter_policy_options {
+  static constexpr bool conditional_add     = false;
+  static constexpr bool fast_l2_add         = false;
+  static constexpr bool early_exit_contains = false;
+};
+
+template <class Policy>
+struct bloom_filter_policy_options<
+  Policy,
+  cuda::std::void_t<decltype(Policy::conditional_add),
+                    decltype(Policy::fast_l2_add),
+                    decltype(Policy::early_exit_contains)>> {
+  static constexpr bool conditional_add     = Policy::conditional_add;
+  static constexpr bool fast_l2_add         = Policy::fast_l2_add;
+  static constexpr bool early_exit_contains = Policy::early_exit_contains;
+};
+
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy>
 class bloom_filter_impl {
  public:
@@ -373,9 +391,17 @@ class bloom_filter_impl {
   template <class HashValue, class BlockIndex>
   __device__ void add_impl(HashValue const& hash_value, BlockIndex block_index)
   {
-    add_impl_functor<HashValue, BlockIndex, policy_type, word_type, thread_scope> functor{
-      hash_value, block_index, policy_, words_, words_per_block};
-    cuda::static_for<words_per_block>(functor);
+#pragma unroll words_per_block
+    for (uint32_t i = 0; i < words_per_block; ++i) {
+      auto const word = policy_.word_pattern(hash_value, i);
+      if (word != 0) {
+        auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
+          *(words_ + (block_index * words_per_block + i))};
+        if (should_update_word(atom_word, word)) {
+          atom_word.fetch_or(word, cuda::memory_order_relaxed);
+        }
+      }
+    }
   }
 
   template <class CG, class ProbeKey>
@@ -486,8 +512,10 @@ class bloom_filter_impl {
       auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
         *(words_ + (block_index * words_per_block + rank))};
       auto const mask = policy_.word_pattern(hash_value, rank);
+      if (!should_update_word(atom_word, mask)) { return; }
 #if defined(__gfx938__)
-      if constexpr (words_per_block == 8 && sizeof(word_type) == 4) {
+      if constexpr (!policy_options::conditional_add && words_per_block == 8 &&
+                    sizeof(word_type) == 4) {
         // Bloom insertion only sets bits. Skip an atomic OR when it would leave this word unchanged.
         if (static_cast<cuda::std::size_t>(num_blocks_) <= (1u << 20) &&
             (atom_word.load(cuda::memory_order_relaxed) & mask) == mask) {
@@ -497,9 +525,15 @@ class bloom_filter_impl {
 #endif
       atom_word.fetch_or(mask, cuda::memory_order_relaxed);
     } else {
-      add_impl_group_functor<HashValue, BlockIndex, word_type, thread_scope, policy_type> functor{
-        hash_value, block_index, words_, words_per_block, rank, num_threads, policy_};
-      cuda::static_for<words_per_block>(functor);
+#pragma unroll
+      for (auto i = rank; i < words_per_block; i += num_threads) {
+        auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
+          *(words_ + (block_index * words_per_block + i))};
+        auto const mask = policy_.word_pattern(hash_value, i);
+        if (should_update_word(atom_word, mask)) {
+          atom_word.fetch_or(mask, cuda::memory_order_relaxed);
+        }
+      }
     }
   }
 
@@ -618,17 +652,20 @@ class bloom_filter_impl {
 
 // Use pragma unroll instead of cuda::static_for to avoid CUDA 12.0 compatibility issues
 #pragma unroll
-      for (size_type i = 0; i < optimal_num_threads; ++i) {
-        if (i >= rank && (i - rank) % num_threads == 0) {
-          auto const thread_offset  = i * words_per_thread;
-          auto const stored_pattern = this->vec_load_words<words_per_thread>(
-            policy_.block_index(hash_value, num_blocks_) * words_per_block + thread_offset);
-
-#pragma unroll
-          for (size_type j = 0; j < words_per_thread; ++j) {
-            auto const expected_pattern = policy_.word_pattern(hash_value, thread_offset + j);
-            if ((stored_pattern[j] & expected_pattern) != expected_pattern) { success = false; }
+      for (uint32_t i = rank; i < optimal_num_threads; i += num_threads) {
+        auto const thread_offset  = i * words_per_thread;
+        auto const stored_pattern = this->vec_load_words<words_per_thread>(
+          policy_.block_index(hash_value, num_blocks_) * words_per_block + thread_offset);
+#pragma unroll words_per_thread
+        for (uint32_t j = 0; j < words_per_thread; ++j) {
+          auto const expected_pattern = policy_.word_pattern(hash_value, thread_offset + j);
+          if ((stored_pattern[j] & expected_pattern) != expected_pattern) {
+            success = false;
+            if constexpr (policy_options::early_exit_contains) { break; }
           }
+        }
+        if constexpr (policy_options::early_exit_contains) {
+          if (!success) { break; }
         }
       }
 
@@ -824,6 +861,20 @@ class bloom_filter_impl {
   // memory_to_use, cuda_thread_scope<NewScope> scope = {}) const noexcept;
 
  private:
+  using policy_options = bloom_filter_policy_options<Policy>;
+
+  [[nodiscard]] __device__ static bool should_update_word(
+    cuda::atomic_ref<word_type, Scope> const& atom_word, word_type mask)
+  {
+    if constexpr (policy_options::fast_l2_add) {
+      if (mask == 0) { return false; }
+    }
+    if constexpr (policy_options::conditional_add) {
+      return (atom_word.load(cuda::memory_order_relaxed) & mask) != mask;
+    }
+    return true;
+  }
+
   template <class HashValue, class Index>
   [[nodiscard]] __device__ bool contains_hash(HashValue hash, Index block) const
   {
