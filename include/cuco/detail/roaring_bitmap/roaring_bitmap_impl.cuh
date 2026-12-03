@@ -199,7 +199,6 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
   {
     cuda::std::uint16_t const upper = value >> 16;
     cuda::std::uint16_t const lower = value & 0xFFFF;
-    cuda::std::uint16_t key;
     auto const& metadata = storage_ref_.metadata();
     if (metadata.num_containers == 0 || upper < metadata.first_container_key ||
         upper > metadata.last_container_key) {
@@ -207,44 +206,35 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     }
 
 
-    if (metadata.num_containers < binary_search_threshold) {
-// linear search
+    auto const key_at = [&](cuda::std::uint32_t index) {
+      auto const* ptr = storage_ref_.key_cards() + index * 2 * sizeof(cuda::std::uint16_t);
+      if constexpr (Aligned) { return aligned_load<cuda::std::uint16_t>(ptr); }
+      else { return misaligned_load<cuda::std::uint16_t>(ptr); }
+    };
+
+    auto const num_containers = static_cast<cuda::std::uint32_t>(metadata.num_containers);
+    if (num_containers < binary_search_threshold) {
 #pragma unroll
-      for (cuda::std::int32_t i = 0; i < storage_ref_.metadata().num_containers; i++) {
-        cuda::std::byte const* key_ptr =
-          storage_ref_.key_cards() + (i * 2) * sizeof(cuda::std::uint16_t);
-        if constexpr (Aligned) {
-          key = aligned_load<cuda::std::uint16_t>(key_ptr);
-        } else {
-          key = misaligned_load<cuda::std::uint16_t>(key_ptr);
-        }
+      for (cuda::std::uint32_t i = 0; i < num_containers; ++i) {
+        auto const key = key_at(i);
         if (key == upper) { return this->contains_container<Aligned, Table>(lower, i); }
         if (key > upper) { return false; }
       }
-    } else {
-      // binary search
-      cuda::std::uint32_t left  = 0;
-      cuda::std::uint32_t right = storage_ref_.metadata().num_containers;
-      while (left < right) {
-        cuda::std::uint32_t mid = left + (right - left) / 2;
-        cuda::std::byte const* key_ptr =
-          storage_ref_.key_cards() + (mid * 2) * sizeof(cuda::std::uint16_t);
-        if constexpr (Aligned) {
-          key = aligned_load<cuda::std::uint16_t>(key_ptr);
-        } else {
-          key = misaligned_load<cuda::std::uint16_t>(key_ptr);
-        }
-
-        if (key == upper) {
-          return this->contains_container<Aligned, Table>(lower, mid);
-        } else if (key < upper) {
-          left = mid + 1;
-        } else {
-          right = mid;
-        }
-      }
+      return false;
     }
-    return false;
+
+    // A single comparison per iteration lets lanes advance their own search bounds.
+    cuda::std::uint32_t first = 0;
+    auto count = num_containers;
+    while (count != 0) {
+      auto const half = count / 2;
+      auto const mid  = first + half;
+      auto const less = key_at(mid) < upper;
+      first = less ? mid + 1 : first;
+      count = less ? count - half - 1 : half;
+    }
+    return first < num_containers && key_at(first) == upper &&
+           this->contains_container<Aligned, Table>(lower, first);
   }
 
   [[nodiscard]] __host__ __device__ cuda::std::size_t size() const noexcept
@@ -374,17 +364,16 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     auto right = num_runs;
     while (left < right) {
       auto const mid = left + (right - left) / 2;
-      auto const* ptr = run_ptr(mid);
-      auto const start = load_word(ptr);
-      if (start > lower) {
+      if (load_word(run_ptr(mid)) > lower) {
         right = mid;
-      } else if (lower - start <= load_word(ptr + sizeof(cuda::std::uint16_t))) {
-        return true;
       } else {
         left = mid + 1;
       }
     }
-    return false;
+    if (left == 0) { return false; }
+    // The runs are disjoint. Only the last run that starts at or before lower can contain it.
+    auto const* run = run_ptr(left - 1);
+    return lower - load_word(run) <= load_word(run + sizeof(cuda::std::uint16_t));
   }
 
   storage_ref_type storage_ref_;
