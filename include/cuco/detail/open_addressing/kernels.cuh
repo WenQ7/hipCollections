@@ -40,6 +40,7 @@
 
 #if defined(__HIP_PLATFORM_NVIDIA__) or defined(__HIP_PLATFORM_NVCC__)
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #else
 #include <hipcub/hipcub.hpp>
 namespace cub = hipcub;
@@ -799,6 +800,36 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void size(StorageRef storage,
   __shared__ typename BlockReduce::TempStorage temp_storage;
   auto const block_count = BlockReduce(temp_storage).Sum(thread_count);
   if (threadIdx.x == 0) { count->fetch_add(block_count, cuda::std::memory_order_relaxed); }
+}
+
+template <int BlockSize, typename Getter, typename Predicate, typename Output, typename Counter>
+CUCO_KERNEL __launch_bounds__(BlockSize) void compact_slots(
+  cuco::detail::index_type n, Getter load, Predicate is_filled, Output output, Counter* counter)
+{
+  using scan = cub::BlockScan<unsigned, BlockSize>;
+  __shared__ typename scan::TempStorage scratch;
+  __shared__ cuco::detail::index_type begin;
+
+  constexpr auto slots_per_block = BlockSize * 2;
+  auto const stride = static_cast<cuco::detail::index_type>(gridDim.x) * slots_per_block;
+  for (auto base = static_cast<cuco::detail::index_type>(blockIdx.x) * slots_per_block;
+       base < n;
+       base += stride) {
+    auto const i      = base + threadIdx.x * 2;
+    auto const first  = load(i < n ? i : 0);
+    auto const second = load(i + 1 < n ? i + 1 : 0);
+    unsigned occupied[2]{i < n && is_filled(first), i + 1 < n && is_filled(second)};
+    unsigned offsets[2];
+    unsigned count;
+    scan(scratch).ExclusiveSum(occupied, offsets, count);
+    if (threadIdx.x == 0 && count != 0) {
+      begin = counter->fetch_add(count, cuda::std::memory_order_relaxed);
+    }
+    __syncthreads();
+    if (occupied[0]) { *(output + begin + offsets[0]) = first; }
+    if (occupied[1]) { *(output + begin + offsets[1]) = second; }
+    __syncthreads();
+  }
 }
 
 template <int BlockSize, typename ContainerRef, typename Predicate>
