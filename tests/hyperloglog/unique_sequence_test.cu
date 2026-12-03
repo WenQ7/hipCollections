@@ -60,7 +60,7 @@ TEMPLATE_TEST_CASE_SIG("hyperloglog: unique sequence",
                        (__int128_t, cuco::xxhash_64<__int128_t>, 1))
 {
   auto num_items_pow2 = GENERATE(25, 26, 28);
-  auto hll_precision  = GENERATE(8, 10, 12, 13, 18, 20);
+  auto hll_precision  = GENERATE(8, 10, 12, 13, 14, 15, 18, 20);
   auto sketch_size_kb = 4 * (1ull << hll_precision) / 1024;
   INFO("hll_precision=" << hll_precision);
   INFO("sketch_size_kb=" << sketch_size_kb);
