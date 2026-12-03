@@ -148,6 +148,10 @@ include(cmake/thirdparty/get_cccl.cmake)
 # - cuco target   ---------------------------------------------------------------------------------
 add_library(cuco INTERFACE)
 add_library(cuco::cuco ALIAS cuco)
+# Host-side launch geometry is selected only for a single-architecture gfx938 build.
+if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
+  target_compile_definitions(cuco INTERFACE CUCO_GFX938_GRID_LIMIT=1)
+endif()
 target_include_directories(cuco INTERFACE
     INTERFACE   $<BUILD_INTERFACE:${CUCO_SOURCE_DIR}/include>
                 $<INSTALL_INTERFACE:include>)

@@ -1016,7 +1016,8 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
   // }();
 
   constexpr auto block_size = 64;
-  auto const grid_size = detail::grid_size(num_keys, cg_size(), detail::default_stride(), block_size);
+  auto const blocks = detail::grid_size(num_keys, cg_size(), detail::default_stride(), block_size);
+  auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(blocks);
 
   auto counter = detail::counter_storage<size_type, Scope, allocator_type>{allocator_};
   counter.reset(stream);

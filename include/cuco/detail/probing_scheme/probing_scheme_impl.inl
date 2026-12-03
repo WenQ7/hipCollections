@@ -47,7 +47,7 @@ namespace detail {
  *
  * @tparam Extent Type of Extent
  */
-template <typename Extent>
+template <typename Extent, bool BoundedStep = false>
 class probing_iterator {
  public:
   using extent_type = Extent;                            ///< Extent type
@@ -84,6 +84,14 @@ class probing_iterator {
   {
     // TODO: step_size_ can be a build time constant (e.g. linear probing)
     //  Worth passing another extent type?
+#if defined(__gfx938__)
+    if constexpr (BoundedStep) {
+      // Both probe factories start inside the extent and bound the step by the extent.
+      auto const wrap_at = static_cast<size_type>(upper_bound_) - step_size_;
+      curr_index_ = curr_index_ < wrap_at ? curr_index_ + step_size_ : curr_index_ - wrap_at;
+      return *this;
+    }
+#endif
     curr_index_ = (curr_index_ + step_size_) % upper_bound_;
     return *this;
   }
@@ -129,7 +137,7 @@ __host__ __device__ constexpr auto linear_probing<CGSize, Hash>::make_iterator(
   using size_type      = typename Extent::value_type;
   size_type const init = cuco::detail::sanitize_hash<size_type>(hash_(probe_key)) %
                          (upper_bound / BucketSize) * BucketSize;
-  return detail::probing_iterator<Extent>{init, static_cast<size_type>(BucketSize), upper_bound};
+  return detail::probing_iterator<Extent, true>{init, static_cast<size_type>(BucketSize), upper_bound};
 }
 
 template <int32_t CGSize, typename Hash>
@@ -144,7 +152,7 @@ __host__ __device__ constexpr auto linear_probing<CGSize, Hash>::make_iterator(
   size_type const init =
     cuco::detail::sanitize_hash<size_type>(hash_(probe_key)) % (upper_bound / stride) * stride +
     g.thread_rank() * BucketSize;
-  return detail::probing_iterator<Extent>{init, stride, upper_bound};
+  return detail::probing_iterator<Extent, true>{init, stride, upper_bound};
 }
 
 template <int32_t CGSize, typename Hash>
@@ -188,7 +196,7 @@ __host__ __device__ constexpr auto double_hashing<CGSize, Hash1, Hash2>::make_it
   ProbeKey probe_key, Extent upper_bound) const noexcept
 {
   using size_type = typename Extent::value_type;
-  return detail::probing_iterator<Extent>{
+  return detail::probing_iterator<Extent, true>{
     static_cast<size_type>(cuco::detail::sanitize_hash<size_type>(hash1_(probe_key)) %
                            (upper_bound / BucketSize) * BucketSize),
     static_cast<size_type>(
@@ -208,7 +216,7 @@ __host__ __device__ constexpr auto double_hashing<CGSize, Hash1, Hash2>::make_it
   int32_t const stride = cg_size * BucketSize;
   using size_type      = typename Extent::value_type;
 
-  return detail::probing_iterator<Extent>{
+  return detail::probing_iterator<Extent, true>{
     static_cast<size_type>(cuco::detail::sanitize_hash<size_type>(hash1_(probe_key)) %
                              (upper_bound / stride) * stride +
                            g.thread_rank() * BucketSize),

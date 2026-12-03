@@ -374,6 +374,12 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     cuda::std::uint32_t left  = 0;
     cuda::std::uint32_t right = storage_ref_.metadata().num_buckets;
     if (right == 0 || bucket_key > storage_ref_.buckets()[right - 1].first) return false;
+#if defined(__gfx938__)
+    // Dense, zero-based bucket keys can be located directly. Gaps use the normal search.
+    if (bucket_key < right && storage_ref_.buckets()[bucket_key].first == bucket_key) {
+      return bucket_type{storage_ref_.buckets()[bucket_key].second}.contains(bucket_value);
+    }
+#endif
     while (left < right) {
       cuda::std::uint32_t mid = left + (right - left) / 2;
       if (storage_ref_.buckets()[mid].first == bucket_key) {
