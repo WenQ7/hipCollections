@@ -60,6 +60,7 @@ namespace cub = hipcub;
 
 #include <cmath>
 #include <cstdint>
+#include <new>
 
 namespace cuco {
 namespace detail {
@@ -1126,8 +1127,11 @@ class open_addressing_impl {
   template <typename Container>
   void rehash_async(extent_type extent, Container const& container, cuda::stream_ref stream)
   {
-    auto const old_storage = std::move(this->storage_);
-    new (&storage_) storage_type{extent, this->allocator(), stream};
+    // Keep the current table alive if allocating the replacement fails.
+    auto replacement = storage_type{extent, this->allocator(), stream};
+    auto const old_storage = std::move(storage_);
+    storage_.~storage_type();
+    new (&storage_) storage_type{std::move(replacement)};
     this->clear_async(stream);
 
     auto const num_buckets = old_storage.num_buckets();

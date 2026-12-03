@@ -26,6 +26,28 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <new>
+
+namespace {
+template <class T>
+struct capped_allocator : cuco::cuda_allocator<T> {
+  std::size_t limit;
+
+  explicit capped_allocator(std::size_t max_count) : limit{max_count} {}
+
+  template <class U>
+  capped_allocator(capped_allocator<U> const& other) noexcept : limit{other.limit}
+  {
+  }
+
+  T* allocate(std::size_t count)
+  {
+    if (count > limit) { throw std::bad_alloc{}; }
+    return cuco::cuda_allocator<T>::allocate(count);
+  }
+};
+}  // namespace
+
 TEST_CASE("static_map rehash test", "")
 {
   using key_type    = int;
@@ -78,4 +100,32 @@ TEST_CASE("Rehash preserves dense multi-slot buckets")
   map.find(first, first + count, values.begin());
   REQUIRE(map.size() == count);
   REQUIRE(cuco::test::equal(values.begin(), values.end(), first, cuda::std::equal_to<std::int32_t>{}));
+}
+
+TEST_CASE("A failed rehash allocation preserves the original table")
+{
+  using map_type = cuco::static_map<int, int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                                   cuda::std::equal_to<int>,
+                                   cuco::linear_probing<4, cuco::default_hash_function<int>>,
+                                   capped_allocator<cuda::std::byte>>;
+  map_type map{1024, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}, {}, {}, {}, {},
+               capped_allocator<cuda::std::byte>{4096}};
+  auto const first = thrust::counting_iterator<int>{0};
+  auto const pairs = thrust::make_transform_iterator(
+    first, cuda::proclaim_return_type<cuco::pair<int, int>>(
+             [] __device__(int key) { return cuco::pair<int, int>{key, 2 * key}; }));
+  constexpr int count = 512;
+  REQUIRE(map.insert(pairs, pairs + count) == count);
+  auto const capacity = map.capacity();
+  auto const* slots = map.ref(cuco::op::find).storage_ref().data();
+  REQUIRE_THROWS_AS(map.rehash(8192), std::bad_alloc);
+  REQUIRE(map.capacity() == capacity);
+  REQUIRE(map.ref(cuco::op::find).storage_ref().data() == slots);
+
+  map.rehash(2048);
+  thrust::device_vector<int> values(count);
+  map.find(first, first + count, values.begin());
+  auto const expected = thrust::make_transform_iterator(
+    first, cuda::proclaim_return_type<int>([] __device__(int key) { return 2 * key; }));
+  REQUIRE(cuco::test::equal(values.begin(), values.end(), expected, cuda::std::equal_to<int>{}));
 }
