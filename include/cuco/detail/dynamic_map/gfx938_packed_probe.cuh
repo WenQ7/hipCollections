@@ -392,10 +392,10 @@ void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b
     constexpr auto slots_per_l2 = (8u << 20) / sizeof(slot_bits);
     auto const slots = static_cast<std::uint64_t>(a_extent.size) + (two ? b_extent.size : 0);
     if constexpr (!Erase) {
-      // The wider pipeline is most effective after the active table exceeds the
-      // cache-friendly range. A second table needs more working-set headroom.
-      auto const min_slots = (two ? 16 : 6) * slots_per_l2;
-      if (n >= (1 << 20) && slots >= min_slots) {
+      // Overlap reads for large working sets with enough queries to amortize the
+      // paired loop. Require a larger footprint when a second table can be probed.
+      auto const min_slots = (two ? 32 : 6) * slots_per_l2;
+      if (n >= (1 << 20) && slots >= min_slots && static_cast<std::uint64_t>(n) >= slots / 4) {
         auto const pairs = n / 2 + n % 2;
         find_pairs<<<packed_grid<probe_width>(pairs), block_size, 0, stream>>>(
           first, n, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss);

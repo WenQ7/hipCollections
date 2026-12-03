@@ -296,7 +296,7 @@ TEST_CASE("Legacy dynamic map queries tolerate empty submaps before and after li
 TEST_CASE("Legacy dynamic map writes every lookup in an odd-sized batch")
 {
   using pair = cuco::pair<std::int32_t, std::int32_t>;
-  constexpr auto count = (1 << 20) + 1;
+  constexpr auto count = (1 << 21) + 1;
   constexpr auto missing = -11;
   constexpr auto guard = -41;
   cuco::dynamic_map<std::int32_t, std::int32_t> map{
