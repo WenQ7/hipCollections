@@ -54,6 +54,7 @@ namespace cub = hipcub;
 #include <cuda/std/cstdint>
 #include <cuda/std/functional>
 #include <cuda/std/iterator>
+#include <cuda/std/type_traits>
 #include <cuda/stream_ref>
 #include <thrust/iterator/constant_iterator.h>
 
@@ -128,12 +129,50 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
                               OutputIt contained,
                               cuda::stream_ref stream) const
   {
+    auto const& metadata = storage_ref_.metadata();
+    auto const contiguous =
+      metadata.last_container_key - metadata.first_container_key == metadata.num_containers - 1;
+    auto const count = cuda::std::distance(first, last);
+    auto const dispatch = [&](auto aligned) {
+      constexpr auto aligned_keys = decltype(aligned)::value;
+      if (contiguous) {
+        launch_bulk<Table, aligned_keys, true>(first, count, contained, stream);
+      } else {
+        launch_bulk<Table, aligned_keys, false>(first, count, contained, stream);
+      }
+    };
+    if (aligned_16_) {
+      dispatch(cuda::std::true_type{});
+    } else {
+      dispatch(cuda::std::false_type{});
+    }
+  }
+
+  template <offset_table Table, bool Aligned, bool Contiguous, class InputIt, class OutputIt>
+  __host__ void launch_bulk(InputIt first,
+                            cuda::std::int64_t count,
+                            OutputIt contained,
+                            cuda::stream_ref stream) const
+  {
     (void)cub::DeviceTransform::Transform(
       first,
       contained,
-      cuda::std::distance(first, last),
+      count,
       cuda::proclaim_return_type<bool>(
-        [*this] __device__(auto key) { return this->contains_value<Table>(key); }),
+        [*this] __device__(cuda::std::uint32_t key) {
+          if constexpr (Contiguous) {
+            auto const upper = key >> 16;
+            auto const& metadata = storage_ref_.metadata();
+            if (upper < metadata.first_container_key || upper > metadata.last_container_key) {
+              return false;
+            }
+            // A contiguous range maps the high bits directly to the container's index.
+            return this->contains_container<Aligned, Table>(
+              key & 0xffff, upper - metadata.first_container_key);
+          } else {
+            return this->dispatch_contains<Aligned, Table>(key);
+          }
+        }),
       stream.get());
   }
 
@@ -401,11 +440,18 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     cuda::std::uint32_t left  = 0;
     auto const& metadata = storage_ref_.metadata();
     cuda::std::uint32_t right = metadata.num_buckets;
-    if (right == 0 || bucket_key < metadata.first_bucket_key ||
-        bucket_key > metadata.last_bucket_key) {
+    auto const prefix = value >> 16;
+    auto const first = static_cast<cuda::std::uint64_t>(metadata.first_bucket_key) << 16;
+    auto const last  = static_cast<cuda::std::uint64_t>(metadata.last_bucket_key) << 16;
+    if (right == 0 || prefix < (first | metadata.first_bucket_containers.first) ||
+        prefix > (last | metadata.last_bucket_containers.last)) {
       return false;
     }
-    // Portable Roaring64 stores a 32-bit bucket count and strictly increasing bucket keys.
+    if (right == 2 && prefix > (first | metadata.first_bucket_containers.last) &&
+        prefix < (last | metadata.last_bucket_containers.first)) {
+      return false;
+    }
+    // The portable format bounds the bucket count to 32 bits and orders the bucket keys.
     if (metadata.last_bucket_key - metadata.first_bucket_key == right - 1) {
       auto const index = bucket_key - metadata.first_bucket_key;
       return bucket_type{storage_ref_.buckets()[index].second}.contains(bucket_value);

@@ -152,6 +152,9 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
      {2048, 0}, {4095, 4}, {8192, 5}, {12288, 0}, {35000, 81}, {65530, 5}}};
   for (size_t count = 1; count <= keys.size(); ++count) {
     CAPTURE(count);
+    auto const container_key = [count, &keys](size_t i) -> uint16_t {
+      return count == keys.size() ? static_cast<uint16_t>(65532 + i) : keys[i];
+    };
     std::vector<byte> bytes;
     auto append = [&](uint32_t value, unsigned width) {
       for (unsigned i = 0; i < width; ++i) {
@@ -166,7 +169,7 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
       for (size_t j = 0; j < run_counts[i]; ++j) {
         cardinality += runs[j].second + 1;
       }
-      append(keys[i], 2);
+      append(container_key(i), 2);
       append(cardinality - 1, 2);
     }
     if (count == keys.size()) {
@@ -186,9 +189,11 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
 
     std::vector<uint32_t> queries;
     std::vector<bool> expected;
+    queries.push_back((uint32_t{container_key(0)} - 1) << 16);
+    expected.push_back(false);
     for (size_t i = 0; i < count; ++i) {
       for (uint32_t lower = 0; lower < (1u << 16); ++lower) {
-        queries.push_back((uint32_t{keys[i]} << 16) | lower);
+        queries.push_back((uint32_t{container_key(i)} << 16) | lower);
         expected.push_back(std::any_of(runs.begin(), runs.begin() + run_counts[i], [&](auto run) {
           return lower >= run.first && lower - run.first <= run.second;
         }));
@@ -255,6 +260,58 @@ TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roa
     thrust::device_vector<bool> result(queries.size());
     bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
     thrust::host_vector<bool> actual = result;
+    REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+  }
+}
+
+TEST_CASE("Roaring64 lookup checks the inner bounds of the first and last buckets", "[roaring_bitmap]")
+{
+  using cuda::std::byte;
+  using cuda::std::uint32_t;
+  using cuda::std::uint64_t;
+
+  constexpr uint32_t first_bucket = 0xfffffffcu;
+  constexpr uint32_t last_bucket  = 0xffffffffu;
+  for (bool empty_first : {false, true}) {
+    CAPTURE(empty_first);
+    std::vector<byte> bytes;
+    auto append = [&](uint32_t value, unsigned width) {
+      for (unsigned i = 0; i < width; ++i) {
+        bytes.push_back(static_cast<byte>(value & 255));
+        value >>= 8;
+      }
+    };
+    auto append_bucket = [&](uint32_t bucket, uint32_t upper, bool empty) {
+      append(bucket, 4);
+      append(12346, 4);
+      append(empty ? 0 : 1, 4);
+      if (!empty) {
+        append(upper, 2);
+        append(1, 2);
+        append(16, 4);
+        append(0, 2);
+        append(65535, 2);
+      }
+    };
+    append(2, 8);
+    append_bucket(first_bucket, 14, empty_first);
+    append_bucket(last_bucket, 65535, false);
+
+    constexpr auto key = [](uint32_t bucket, uint32_t upper, uint32_t lower = 0) {
+      return (uint64_t{bucket} << 32) | (upper << 16) | lower;
+    };
+    std::array<uint64_t, 10> queries{
+      key(first_bucket - 1, 65535), key(first_bucket, 13), key(first_bucket, 14),
+      key(first_bucket, 14, 65535), key(first_bucket, 15), key(first_bucket + 1, 14),
+      key(last_bucket, 65534), key(last_bucket, 65535), key(last_bucket, 65535, 1),
+      key(last_bucket, 65535, 65535)};
+    std::array<bool, 10> expected{
+      false, false, !empty_first, !empty_first, false, false, false, true, false, true};
+    cuco::experimental::roaring_bitmap<uint64_t> bitmap{bytes.data()};
+    thrust::device_vector<uint64_t> input(queries.begin(), queries.end());
+    thrust::device_vector<bool> output(queries.size());
+    bitmap.contains(input.begin(), input.end(), output.begin());
+    thrust::host_vector<bool> actual = output;
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
   }
 }
