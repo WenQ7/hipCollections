@@ -176,13 +176,14 @@ void dynamic_map<Key, Value, Scope, Allocator>::insert(
 
   std::size_t submap_idx = 0;
   while (num_to_insert > 0) {
+    auto& target = *submaps_[submap_idx];
     std::size_t capacity_remaining =
-      max_load_factor_ * submaps_[submap_idx]->get_capacity() - submaps_[submap_idx]->get_size();
+      max_load_factor_ * target.get_capacity() - target.get_size();
     // If we are tying to insert some of the remaining keys into this submap, we can insert
     // only if we meet the minimum insert size.
     if (capacity_remaining >= min_insert_size_) {
-      CUCO_CUDA_TRY(
-        cudaMemsetAsync(submap_num_successes_[submap_idx], 0, sizeof(atomic_ctr_type), stream));
+      auto* const successes = target.num_successes_;
+      CUCO_CUDA_TRY(cudaMemsetAsync(successes, 0, sizeof(atomic_ctr_type), stream));
 
       auto const n         = std::min(capacity_remaining, num_to_insert);
       auto const grid_size = (tile_size * n + stride * block_size - 1) / (stride * block_size);
@@ -207,12 +208,12 @@ void dynamic_map<Key, Value, Scope, Allocator>::insert(
 
       std::size_t h_num_successes;
       CUCO_CUDA_TRY(cudaMemcpyAsync(&h_num_successes,
-                                    submap_num_successes_[submap_idx],
+                                    successes,
                                     sizeof(atomic_ctr_type),
                                     cudaMemcpyDeviceToHost,
                                     stream));
       CUCO_CUDA_TRY(cudaStreamSynchronize(stream));
-      submaps_[submap_idx]->size_ += h_num_successes;
+      target.size_ += h_num_successes;
       size_ += h_num_successes;
       first += n;
       num_to_insert -= n;
@@ -249,8 +250,8 @@ void dynamic_map<Key, Value, Scope, Allocator>::erase(
       auto& a = *submaps_[first_submap];
       auto& b = *submaps_[last_submap - 1];
       if (packed::supports_extent(a.get_capacity()) && packed::supports_extent(b.get_capacity())) {
-        atomic_ctr_type* ac = submap_num_successes_[first_submap];
-        atomic_ctr_type* bc = submap_num_successes_[last_submap - 1];
+        auto* const ac = a.num_successes_;
+        auto* const bc = b.num_successes_;
         CUCO_CUDA_TRY(cudaMemsetAsync(ac, 0, sizeof(atomic_ctr_type), stream));
         if (two) { CUCO_CUDA_TRY(cudaMemsetAsync(bc, 0, sizeof(atomic_ctr_type), stream)); }
         packed::launch_query<true>(
@@ -277,7 +278,7 @@ void dynamic_map<Key, Value, Scope, Allocator>::erase(
 
   // zero out submap success counters
   for (std::size_t i = first_submap; i < last_submap; ++i) {
-    CUCO_CUDA_TRY(cudaMemsetAsync(submap_num_successes_[i], 0, sizeof(atomic_ctr_type), stream));
+    CUCO_CUDA_TRY(cudaMemsetAsync(submaps_[i]->num_successes_, 0, sizeof(atomic_ctr_type), stream));
   }
 
   auto const temp_storage_size = num_submaps * sizeof(unsigned long long);
@@ -294,7 +295,7 @@ void dynamic_map<Key, Value, Scope, Allocator>::erase(
   for (std::size_t i = first_submap; i < last_submap; ++i) {
     std::size_t h_submap_num_successes;
     CUCO_CUDA_TRY(cudaMemcpyAsync(&h_submap_num_successes,
-                                  submap_num_successes_[i],
+                                  submaps_[i]->num_successes_,
                                   sizeof(atomic_ctr_type),
                                   cudaMemcpyDeviceToHost,
                                   stream));
