@@ -22,19 +22,26 @@ __device__ inline bool claim_window(Tile tile,
 {
   using atomic_slot = cuda::atomic_ref<std::uint64_t, Scope>;
   auto const lane = tile.thread_rank();
-  auto const pair_index = ((preferred + lane) & 7u) * 2;
-  auto* cells = reinterpret_cast<std::uint64_t*>(slots + std::size_t{bucket} * 16 + pair_index);
-  bool first  = atomic_slot{cells[0]}.load(cuda::memory_order_relaxed) == empty;
-  bool second = atomic_slot{cells[1]}.load(cuda::memory_order_relaxed) == empty;
-  while (auto const available = tile.ballot(first || second)) {
+  auto const first_group  = (preferred + 2 * lane) & 7u;
+  auto const second_group = (first_group + 1) & 7u;
+  auto* first = reinterpret_cast<std::uint64_t*>(slots + std::size_t{bucket} * 16 + first_group * 2);
+  auto* second = reinterpret_cast<std::uint64_t*>(slots + std::size_t{bucket} * 16 + second_group * 2);
+  auto const is_empty = [empty](std::uint64_t& slot) {
+    return static_cast<unsigned>(atomic_slot{slot}.load(cuda::memory_order_relaxed) == empty);
+  };
+  auto free = is_empty(first[0]) | (is_empty(first[1]) << 1) | (is_empty(second[0]) << 2) |
+              (is_empty(second[1]) << 3);
+  while (auto const available = tile.ballot(free != 0)) {
     auto const owner = static_cast<unsigned>(__ffs(static_cast<int>(available)) - 1);
     bool inserted = false;
     if (lane == owner) {
+      // Each lane claims the earlier empty slot in a two-slot group first.
+      auto const which = __ffs(static_cast<int>(free)) - 1;
+      free &= ~(1u << which);
+      auto* address = which < 2 ? first + which : second + (which - 2);
       auto expected = empty;
-      auto& cell = cells[first ? 0 : 1];
-      inserted = atomic_slot{cell}.compare_exchange_strong(expected, value, cuda::memory_order_relaxed);
-      if (first) { first = false; }
-      else { second = false; }
+      inserted =
+        atomic_slot{*address}.compare_exchange_strong(expected, value, cuda::memory_order_relaxed);
     }
     if (tile.any(inserted)) { return true; }
   }
@@ -51,7 +58,7 @@ CUCO_KERNEL __launch_bounds__(Threads) void insert(InputIt first,
                                                    bucket_divisor steps)
 {
   namespace cg = cooperative_groups;
-  constexpr unsigned lanes = 8;
+  constexpr unsigned lanes = 4;
   using pair_type = typename Ref::value_type;
   using atomic_slot = cuda::atomic_ref<std::uint64_t, Scope>;
   static_assert(sizeof(pair_type) == sizeof(std::uint64_t));
