@@ -14,9 +14,12 @@
  * limitations under the License.
  */
 
+#include <test_utils.hpp>
+
 #include <cuco/static_map.cuh>
 
 #include <cuda/functional>
+#include <thrust/device_vector.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
@@ -54,4 +57,24 @@ TEST_CASE("static_map rehash test", "")
   map.erase(keys_begin, keys_begin + num_erased_keys);
   map.rehash();
   REQUIRE(map.size() == num_keys - num_erased_keys);
+}
+
+TEST_CASE("Rehash preserves dense multi-slot buckets")
+{
+  using map_type = cuco::static_map<std::int32_t, std::int32_t, cuco::extent<std::size_t>,
+                                   cuda::thread_scope_device, cuda::std::equal_to<std::int32_t>,
+                                   cuco::linear_probing<4, cuco::default_hash_function<std::int32_t>>,
+                                   cuco::cuda_allocator<cuda::std::byte>, cuco::storage<4>>;
+  constexpr int count = 24000;
+  map_type map{32768, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{-1}};
+  auto const first = thrust::counting_iterator<std::int32_t>{0};
+  auto const pairs = thrust::make_transform_iterator(
+    first, cuda::proclaim_return_type<cuco::pair<std::int32_t, std::int32_t>>(
+             [] __device__(std::int32_t k) { return cuco::pair<std::int32_t, std::int32_t>{k, k}; }));
+  REQUIRE(map.insert(pairs, pairs + count) == count);
+  map.rehash(65536);
+  thrust::device_vector<std::int32_t> values(count, -1);
+  map.find(first, first + count, values.begin());
+  REQUIRE(map.size() == count);
+  REQUIRE(cuco::test::equal(values.begin(), values.end(), first, cuda::std::equal_to<std::int32_t>{}));
 }

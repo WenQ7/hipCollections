@@ -35,6 +35,7 @@
 
 #include "hip/hip_runtime.h"
 
+#include <cuco/cuda_runtime_api.h>
 #include <cuco/detail/utility/cuda.cuh>
 
 #if defined(__HIP_PLATFORM_NVIDIA__) or defined(__HIP_PLATFORM_NVCC__)
@@ -46,6 +47,7 @@ namespace cub = hipcub;
 #include <cuco/detail/__config>
 
 #include <cuda/atomic>
+#include <cuda/std/bit>
 #include <cuda/functional>
 #include <cuda/std/iterator>
 #include <cuda/std/type_traits>
@@ -797,12 +799,19 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void rehash(
 {
   namespace cg = cooperative_groups;
 
-  __shared__ typename ContainerRef::value_type buffer[BlockSize];
-  __shared__ unsigned int buffer_size;
+  using value_type = typename ContainerRef::value_type;
+  constexpr unsigned slots_per_bucket = ContainerRef::bucket_size;
+  constexpr unsigned slots_in_budget = 16384 / (BlockSize * sizeof(value_type));
+  constexpr unsigned slots_per_pass =
+    slots_in_budget == 0 ? 1 : cuda::std::min(slots_per_bucket, slots_in_budget);
+  __shared__ value_type buffer[BlockSize * slots_per_pass];
+  __shared__ unsigned records;
 
   auto constexpr cg_size = ContainerRef::cg_size;
   auto const block       = cg::this_thread_block();
   auto const tile        = cg::tiled_partition<cg_size, cg::thread_block>(block);
+  constexpr auto wave_size = cuda::std::min<int>(BlockSize, HIPCO_DEVICE_WAVEFRONT_SIZE);
+  auto const wave = cg::tiled_partition<wave_size, cg::thread_block>(block);
 
   auto const thread_rank         = block.thread_rank();
   auto constexpr tiles_per_block = BlockSize / cg_size;  // tile.meta_group_size() but constexpr
@@ -812,27 +821,34 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void rehash(
   auto const n                   = storage_ref.num_buckets();
 
   while (static_cast<unsigned long>(idx - thread_rank) < n) {
-    if (thread_rank == 0) { buffer_size = 0; }
-    block.sync();
-
-    // gather values in shmem buffer
-    if (static_cast<unsigned long>(idx) < n) {
-      auto const bucket = storage_ref[idx];
-
-      for (auto const& slot : bucket) {
-        if (is_filled(slot)) { buffer[atomicAdd(&buffer_size, 1)] = slot; } // TODO(HIP/AMD): switch back to atomicAdd_block if available.
+    bool const active = static_cast<unsigned long>(idx) < n;
+    // Inactive lanes participate in the ballot but contribute no records.
+    // The storage accessor takes a slot offset, while idx is a bucket index.
+    auto const bucket = storage_ref[active ? idx * slots_per_bucket : 0];
+    for (unsigned first_slot = 0; first_slot < slots_per_bucket; first_slot += slots_per_pass) {
+      auto const end = cuda::std::min(first_slot + slots_per_pass, slots_per_bucket);
+      if (thread_rank == 0) { records = 0; }
+      block.sync();
+      for (auto slot = first_slot; slot < end; ++slot) {
+        bool const filled = active && is_filled(bucket[slot]);
+        auto const mask = static_cast<std::uint64_t>(wave.ballot(filled));
+        if (mask) {
+          auto const rank = wave.thread_rank();
+          unsigned offset = 0;
+          if (rank == 0) { offset = atomicAdd(&records, static_cast<unsigned>(cuda::std::popcount(mask))); }
+          offset = wave.shfl(offset, 0);
+          if (filled) {
+            auto const lower_lanes = (std::uint64_t{1} << rank) - 1;
+            buffer[offset + cuda::std::popcount(mask & lower_lanes)] = bucket[slot];
+          }
+        }
       }
+      block.sync();
+      for (auto tidx = tile_rank; tidx < records; tidx += tiles_per_block) {
+        container_ref.insert(tile, buffer[tidx]);
+      }
+      block.sync();
     }
-    block.sync();
-
-    auto const local_buffer_size = buffer_size;
-
-    // insert from shmem buffer into the container
-    for (auto tidx = tile_rank; tidx < local_buffer_size; tidx += tiles_per_block) {
-      container_ref.insert(tile, buffer[tidx]);
-    }
-    block.sync();
-
     idx += loop_stride;
   }
 }
