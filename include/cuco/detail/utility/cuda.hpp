@@ -41,6 +41,16 @@ namespace cuco {
 namespace detail {
 
 constexpr std::int32_t default_block_size() noexcept { return 128; }
+// These bulk kernels iterate by grid stride; limiting the grid bounds scheduling overhead.
+constexpr index_type bulk_grid_limit_gfx938(index_type blocks) noexcept
+{
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+  return blocks > 32768 ? 32768 : blocks;
+#else
+  return blocks;
+#endif
+}
+
 /// Default stride
 constexpr std::int32_t default_stride() noexcept { return 1; }
 

@@ -482,7 +482,17 @@ class bloom_filter_impl {
     if constexpr (num_threads == words_per_block) {
       auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
         *(words_ + (block_index * words_per_block + rank))};
-      atom_word.fetch_or(policy_.word_pattern(hash_value, rank), cuda::memory_order_relaxed);
+      auto const mask = policy_.word_pattern(hash_value, rank);
+#if defined(__gfx938__)
+      if constexpr (words_per_block == 8 && sizeof(word_type) == 4) {
+        // Bloom insertion only sets bits. Skip an atomic OR when it would leave this word unchanged.
+        if (static_cast<cuda::std::size_t>(num_blocks_) <= (1u << 20) &&
+            (atom_word.load(cuda::memory_order_relaxed) & mask) == mask) {
+          return;
+        }
+      }
+#endif
+      atom_word.fetch_or(mask, cuda::memory_order_relaxed);
     } else {
       add_impl_group_functor<HashValue, BlockIndex, word_type, thread_scope, policy_type> functor{
         hash_value, block_index, words_, words_per_block, rank, num_threads, policy_};
@@ -679,8 +689,11 @@ class bloom_filter_impl {
 
     auto constexpr cg_size    = contains_optimal_cg_size();
     auto constexpr block_size = cuco::detail::default_block_size();
-    auto const grid_size =
+    auto const full_grid =
       cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+
+    auto const grid_size = words_per_block == 8 && sizeof(word_type) == 4
+                             ? cuco::detail::bulk_grid_limit_gfx938(full_grid) : full_grid;
 
     detail::bloom_filter_ns::contains_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(

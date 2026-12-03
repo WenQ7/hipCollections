@@ -361,7 +361,8 @@ class open_addressing_impl {
     counter.reset(stream);
 
     constexpr auto block_size = 256;
-    auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const blocks = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const grid_size = has_payload && cg_size == 8 ? cuco::detail::bulk_grid_limit_gfx938(blocks) : blocks;
 
     detail::open_addressing_ns::insert_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
@@ -404,7 +405,8 @@ class open_addressing_impl {
     if (num_keys == 0) { return; }
 
     constexpr auto block_size = 256;
-    auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const blocks = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const grid_size = has_payload && cg_size == 8 ? cuco::detail::bulk_grid_limit_gfx938(blocks) : blocks;
 
     detail::open_addressing_ns::insert_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
@@ -1226,7 +1228,8 @@ class open_addressing_impl {
     counter.reset(stream);
 
     constexpr auto block_size = 256;
-    auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const blocks = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
+    auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(blocks);
 
     detail::open_addressing_ns::count<IsOuter, cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
