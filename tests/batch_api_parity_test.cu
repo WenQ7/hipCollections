@@ -10,6 +10,7 @@
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -237,6 +238,41 @@ TEST_CASE("Experimental dynamic map postpones tombstone rebuilds without hiding 
   found = values;
   CHECK((std::vector<int>(found.begin(), found.end()) == std::vector<int>{100, 26, 77, 50}));
 }
+
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+TEST_CASE("Experimental dynamic map confirms upsert capacity with an exact count")
+{
+  using pair = cuco::pair<int, int>;
+  cuco::experimental::dynamic_map<int, int> map{
+    1u << 21, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}};
+  auto const original_capacity = map.capacity();
+  auto const load_limit = static_cast<int>(original_capacity / 2);
+  auto const indices = thrust::make_counting_iterator(0);
+  auto initial = thrust::make_transform_iterator(
+    indices, [] __device__(int index) { return pair{index, index}; });
+  map.insert(initial, initial + load_limit);
+
+  constexpr auto count = 8192;
+  auto updates = thrust::make_transform_iterator(
+    indices, [] __device__(int index) { return pair{index, index + 1}; });
+  map.insert_or_assign(updates, updates + count);
+  CHECK(map.capacity() == original_capacity);
+  CHECK(map.size() == load_limit);
+
+  auto mixed = thrust::make_transform_iterator(indices, [load_limit] __device__(int index) {
+    return pair{index == count - 1 ? load_limit : index, index + 2};
+  });
+  thrust::device_vector<int> found(count);
+  thrust::device_vector<bool> inserted(count);
+  map.insert_and_find(mixed, mixed + count, found.begin(), inserted.begin());
+  CHECK(map.capacity() > original_capacity);
+  CHECK(map.size() == load_limit + 1);
+  CHECK(static_cast<int>(found.front()) == 1);
+  CHECK(static_cast<int>(found.back()) == count + 1);
+  CHECK_FALSE(static_cast<bool>(inserted.front()));
+  CHECK(static_cast<bool>(inserted.back()));
+}
+#endif
 
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
 {
