@@ -293,6 +293,36 @@ TEST_CASE("Legacy dynamic map queries tolerate empty submaps before and after li
 }
 
 #if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+TEST_CASE("Legacy dynamic map writes every lookup in an odd-sized batch")
+{
+  using pair = cuco::pair<std::int32_t, std::int32_t>;
+  constexpr auto count = (1 << 20) + 1;
+  constexpr auto missing = -11;
+  constexpr auto guard = -41;
+  cuco::dynamic_map<std::int32_t, std::int32_t> map{
+    6u << 20, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{missing},
+    cuco::erased_key<std::int32_t>{-2}};
+  auto const input = device_values({pair{17, 173}, pair{81, 817}});
+  map.insert(input.begin(), input.end());
+  auto const indices = thrust::make_counting_iterator(0);
+  auto keys = thrust::make_transform_iterator(indices, [] __device__(int i) {
+    if (i == count - 1) { return 81; }
+    return i % 4 == 0 ? 17 : (i % 4 == 1 ? 111 : (i % 4 == 2 ? -1 : -2));
+  });
+  thrust::device_vector<std::int32_t> values(count + 2, guard);
+  map.find(keys, keys + count, values.begin() + 1);
+
+  thrust::host_vector<std::int32_t> host = values;
+  CHECK(host.front() == guard);
+  CHECK(host.back() == guard);
+  CHECK(host[count] == 817);
+  std::size_t mismatches = 0;
+  for (int i = 0; i + 1 < count; ++i) {
+    mismatches += host[i + 1] != (i % 4 == 0 ? 173 : missing);
+  }
+  CHECK(mismatches == 0);
+}
+
 TEST_CASE("Experimental dynamic map confirms upsert capacity with an exact count")
 {
   using pair = cuco::pair<int, int>;

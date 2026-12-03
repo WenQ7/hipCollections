@@ -73,30 +73,57 @@ struct probe_hit {
   __device__ explicit operator bool() const { return owner >= 0; }
 };
 
-template <int QueryWidth, class Tile, class View>
-__device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint32_t hash,
-                           std::int32_t key, std::int32_t empty)
+struct probe_window {
+  slot_bits* slots{};
+  std::uint32_t index{};
+  slot_bits bits{};
+};
+
+template <class View>
+__device__ slot_bits* packed_slots(View& view)
 {
   using storage_slot = cuda::std::remove_cv_t<cuda::std::remove_pointer_t<decltype(view.get_slots())>>;
   static_assert(sizeof(storage_slot) == sizeof(slot_bits));
   static_assert(alignof(storage_slot) >= slot_atomic::required_alignment);
   // Legacy INT32 maps publish keys and values together with a packed CAS.
-  auto* slots = reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
-  auto const rank = tile.thread_rank();
-  auto index      = extent.initial(hash + rank);
-  if constexpr (QueryWidth == probe_width) {
-    while (true) {
-      auto* address      = slots + index;
-      auto const bits    = slot_atomic{*address}.load(cuda::memory_order_relaxed);
-      auto const stored  = cuda::std::bit_cast<slot_value>(bits);
-      auto const matched = tile.ballot(stored.first != empty && stored.first == key);
-      if (matched) { return {address, bits, __ffs(static_cast<int>(matched)) - 1}; }
-      if (tile.any(stored.first == empty)) { return {}; }
-      index = extent.advance(index);
+  return reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
+}
+
+__device__ inline probe_window read_window(slot_bits* slots, slot_extent extent,
+                                           std::uint32_t hash, unsigned lane)
+{
+  auto const index = extent.initial(hash + lane);
+  return {slots, index, slot_atomic{slots[index]}.load(cuda::memory_order_relaxed)};
+}
+
+template <class Tile>
+__device__ probe_hit resolve_window(Tile tile, slot_extent extent, probe_window window,
+                                    std::int32_t key, std::int32_t empty)
+{
+  while (true) {
+    auto const stored  = cuda::std::bit_cast<slot_value>(window.bits).first;
+    auto const matched = tile.ballot(stored != empty && stored == key);
+    if (matched) {
+      return {window.slots + window.index, window.bits, __ffs(static_cast<int>(matched)) - 1};
     }
+    if (tile.any(stored == empty)) { return {}; }
+    window.index = extent.advance(window.index);
+    window.bits  = slot_atomic{window.slots[window.index]}.load(cuda::memory_order_relaxed);
+  }
+}
+
+template <int QueryWidth, class Tile, class View>
+__device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint32_t hash,
+                           std::int32_t key, std::int32_t empty)
+{
+  auto* slots = packed_slots(view);
+  auto const rank = tile.thread_rank();
+  if constexpr (QueryWidth == probe_width) {
+    return resolve_window(tile, extent, read_window(slots, extent, hash, rank), key, empty);
   } else {
     static_assert(QueryWidth * 2 == probe_width);
     // Preserve the original four-slot window, including 32-bit hash wrap before reduction.
+    auto index  = extent.initial(hash + rank);
     auto second = extent.initial(hash + rank + QueryWidth);
     while (true) {
       auto* first_slot   = slots + index;
@@ -290,6 +317,70 @@ void launch_insert(InputIt first, std::int64_t n, TargetView target, OtherView o
   }
 }
 
+template <class InputIt, class OutputIt, class View, class Hash>
+CUCO_KERNEL __launch_bounds__(block_size) void find_pairs(InputIt first,
+                                                           std::int64_t n,
+                                                           OutputIt output,
+                                                           View a,
+                                                           View b,
+                                                           slot_extent a_extent,
+                                                           slot_extent b_extent,
+                                                           bool two,
+                                                           Hash hash,
+                                                           std::int32_t empty,
+                                                           std::int32_t erased,
+                                                           std::int32_t miss)
+{
+  auto const tile = cooperative_groups::tiled_partition<probe_width>(
+    cooperative_groups::this_thread_block());
+  auto const lane = tile.thread_rank();
+  constexpr auto queries_per_tile = 2;
+  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) /
+                      probe_width * queries_per_tile;
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size /
+                       probe_width * queries_per_tile;
+  auto* a_slots = packed_slots(a);
+  auto* b_slots = packed_slots(b);
+
+  for (auto i = start; i < n; i += stride) {
+    auto const has_second = i + 1 < n;
+    auto const key0       = static_cast<std::int32_t>(*(first + i));
+    auto const key1       = has_second ? static_cast<std::int32_t>(*(first + i + 1)) : empty;
+    auto const hash0      = hash(key0);
+    auto const hash1      = hash(key1);
+    auto const valid0     = key0 != empty && key0 != erased;
+    auto const valid1     = key1 != empty && key1 != erased;
+
+    // Issue the initial loads together so independent probes can overlap their read latency.
+    auto const initial0 =
+      valid0 ? read_window(a_slots, a_extent, hash0, lane) : probe_window{};
+    auto const initial1 =
+      valid1 ? read_window(a_slots, a_extent, hash1, lane) : probe_window{};
+    auto hit0 = valid0 ? resolve_window(tile, a_extent, initial0, key0, empty) : probe_hit{};
+    auto hit1 = valid1 ? resolve_window(tile, a_extent, initial1, key1, empty) : probe_hit{};
+
+    if (two) {
+      auto const search0 = valid0 && !hit0;
+      auto const search1 = valid1 && !hit1;
+      auto const next0 = search0 ? read_window(b_slots, b_extent, hash0, lane) : probe_window{};
+      auto const next1 = search1 ? read_window(b_slots, b_extent, hash1, lane) : probe_window{};
+      if (search0) { hit0 = resolve_window(tile, b_extent, next0, key0, empty); }
+      if (search1) { hit1 = resolve_window(tile, b_extent, next1, key1, empty); }
+    }
+
+    auto const value0 = hit0
+                          ? tile.shfl(cuda::std::bit_cast<slot_value>(hit0.bits).second, hit0.owner)
+                          : miss;
+    auto const value1 = hit1
+                          ? tile.shfl(cuda::std::bit_cast<slot_value>(hit1.bits).second, hit1.owner)
+                          : miss;
+    if (lane == 0) {
+      *(output + i) = value0;
+      if (has_second) { *(output + i + 1) = value1; }
+    }
+  }
+}
+
 template <bool Erase, bool Contains = false, class InputIt, class OutputIt,
           class View, class Hash, class Counter>
 void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b,
@@ -300,6 +391,17 @@ void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b
   if constexpr (!Contains) {
     constexpr auto slots_per_l2 = (8u << 20) / sizeof(slot_bits);
     auto const slots = static_cast<std::uint64_t>(a_extent.size) + (two ? b_extent.size : 0);
+    if constexpr (!Erase) {
+      // The wider pipeline is most effective after the active table exceeds the
+      // cache-friendly range. A second table needs more working-set headroom.
+      auto const min_slots = (two ? 16 : 6) * slots_per_l2;
+      if (n >= (1 << 20) && slots >= min_slots) {
+        auto const pairs = n / 2 + n % 2;
+        find_pairs<<<packed_grid<probe_width>(pairs), block_size, 0, stream>>>(
+          first, n, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss);
+        return;
+      }
+    }
     // Within this working set, assigning each lane two reads increases the number
     // of independent queries per wave. Wider tiles sustain larger random reads.
     if (n >= (1 << 18) && slots >= slots_per_l2 && slots <= 4 * slots_per_l2) {
