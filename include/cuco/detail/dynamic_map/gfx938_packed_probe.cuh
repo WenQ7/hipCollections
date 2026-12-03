@@ -92,7 +92,7 @@ __device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint3
   }
 }
 
-template <bool Erase, class InputIt, class OutputIt, class View, class Hash, class Counter>
+template <bool Erase, bool Contains = false, class InputIt, class OutputIt, class View, class Hash, class Counter>
 CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t n, OutputIt output,
                                                      View a, View b, slot_extent a_extent,
                                                      slot_extent b_extent, bool two, Hash hash,
@@ -130,9 +130,13 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
       }
     } else {
       if (!hit && two && valid) { hit = probe(tile, b, b_extent, h, key, empty); }
-      auto const value = hit ? tile.shfl(cuda::std::bit_cast<slot_value>(hit.bits).second, hit.owner)
-                             : miss;
-      if (tile.thread_rank() == 0) { *(output + i) = value; }
+      if constexpr (Contains) {
+        if (tile.thread_rank() == 0) { *(output + i) = static_cast<bool>(hit); }
+      } else {
+        auto const value = hit ? tile.shfl(cuda::std::bit_cast<slot_value>(hit.bits).second, hit.owner)
+                               : miss;
+        if (tile.thread_rank() == 0) { *(output + i) = value; }
+      }
     }
   }
 
@@ -147,6 +151,39 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
       if (low) { a_count->fetch_add(low, cuda::memory_order_relaxed); }
       if (two && high) { b_count->fetch_add(high, cuda::memory_order_relaxed); }
     }
+  }
+}
+
+template <class KeyOut, class ValueOut, class View, class Counter>
+CUCO_KERNEL __launch_bounds__(block_size) void gather(View view, std::size_t n, KeyOut keys,
+                                                      ValueOut values, Counter* counter,
+                                                      std::int32_t empty, std::int32_t erased)
+{
+  using scan = cub::BlockScan<unsigned, block_size>;
+  __shared__ typename scan::TempStorage scratch;
+  __shared__ std::size_t begin;
+  auto const stride = static_cast<std::size_t>(gridDim.x) * block_size;
+  auto const rank = threadIdx.x;
+  using storage_slot = cuda::std::remove_cv_t<cuda::std::remove_pointer_t<decltype(view.get_slots())>>;
+  auto* slots = reinterpret_cast<slot_bits*>(const_cast<storage_slot*>(view.get_slots()));
+  for (auto base = static_cast<std::size_t>(blockIdx.x) * block_size; base < n; base += stride) {
+    auto const index = base + rank;
+    slot_value value{empty, 0};
+    if (index < n) {
+      value = cuda::std::bit_cast<slot_value>(slot_atomic{slots[index]}.load(cuda::memory_order_relaxed));
+    }
+    bool const occupied = value.first != empty && value.first != erased;
+    unsigned offset, count;
+    scan(scratch).ExclusiveSum(static_cast<unsigned>(occupied), offset, count);
+    if (rank == 0 && count != 0) {
+      begin = counter->fetch_add(count, cuda::memory_order_relaxed);
+    }
+    __syncthreads();
+    if (occupied) {
+      keys[begin + offset] = value.first;
+      values[begin + offset] = value.second;
+    }
+    __syncthreads();
   }
 }
 

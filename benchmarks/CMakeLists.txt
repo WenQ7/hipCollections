@@ -119,6 +119,7 @@ ConfigureBench(STATIC_MULTIMAP_BENCH
 #  dynamic_map/find_bench.cu
 #  dynamic_map/contains_bench.cu
 #  dynamic_map/erase_bench.cu)
+ConfigureBench(DYNAMIC_MAP_API_BENCH dynamic_map/api_bench.cu)
 
 # ###################################################################################################
 # - hash function benchmarks ----------------------------------------------------------------------

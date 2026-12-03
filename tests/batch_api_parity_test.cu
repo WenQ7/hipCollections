@@ -5,6 +5,7 @@
 #include <cuco/hyperloglog.cuh>
 #include <cuco/roaring_bitmap.cuh>
 #include <cuco/static_multiset.cuh>
+#include <cuco/utility/reduction_functors.cuh>
 
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
@@ -137,6 +138,36 @@ TEST_CASE("Experimental dynamic map preserves keys and values across growth and 
   thrust::device_vector<int> all_keys(host.size()), all_values(host.size());
   auto const ends = map.retrieve_all(all_keys.begin(), all_values.begin());
   CHECK(ends.first - all_keys.begin() == host.size() - 1);
+}
+
+TEST_CASE("Experimental dynamic map supports fused inserts through growth and deletion")
+{
+  using pair = cuco::pair<int, int>;
+  cuco::experimental::dynamic_map<int, int> map{
+    4, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}, cuco::erased_key<int>{-2}};
+  auto initial = device_values({pair{1, 10}, pair{2, 20}});
+  map.insert(initial.begin(), initial.end());
+  auto const initial_capacity = map.capacity();
+  auto mixed = device_values({pair{1, 900}, pair{3, 30}, pair{4, 40}, pair{5, 50}});
+  thrust::device_vector<int> found(mixed.size());
+  thrust::device_vector<bool> inserted(mixed.size());
+  map.insert_and_find(mixed.begin(), mixed.end(), found.begin(), inserted.begin());
+  CHECK(map.capacity() > initial_capacity);
+  CHECK(map.size() == 5);
+  thrust::host_vector<int> mapped = found;
+  thrust::host_vector<bool> status = inserted;
+  CHECK((std::vector<int>(mapped.begin(), mapped.end()) == std::vector<int>{10, 30, 40, 50}));
+  CHECK((std::vector<bool>(status.begin(), status.end()) == std::vector<bool>{false, true, true, true}));
+
+  auto updates = device_values({pair{1, 7}, pair{6, 60}});
+  map.insert_or_apply(updates.begin(), updates.end(), cuco::reduce::plus{});
+  auto queries = device_values({1, 2, 3, 6});
+  map.erase_async(queries.begin() + 1, queries.begin() + 2);
+  map.insert_or_assign(initial.begin() + 1, initial.end());
+  map.find(queries.begin(), queries.end(), found.begin());
+  mapped = found;
+  CHECK((std::vector<int>(mapped.begin(), mapped.end()) == std::vector<int>{17, 20, 30, 60}));
+  CHECK(map.size() == 6);
 }
 
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")

@@ -349,6 +349,24 @@ template <typename KeyOut, typename ValueOut>
 std::pair<KeyOut, ValueOut> dynamic_map<Key, Value, Scope, Allocator>::retrieve_all(
   KeyOut keys_out, ValueOut values_out, cudaStream_t stream) const
 {
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> &&
+                cuda::std::is_same_v<Value, std::int32_t> && Scope == cuda::thread_scope_device) {
+    namespace packed = detail::dynamic_gfx938;
+    auto counter = detail::counter_storage<std::size_t, Scope, Allocator>{this->alloc_};
+    counter.reset({stream});
+    for (auto const& submap : submaps_) {
+      if (submap->get_size() == 0) { continue; }
+      auto const slots = submap->get_capacity();
+      auto const blocks = std::min<std::size_t>((slots - 1) / packed::block_size + 1, packed::max_blocks);
+      packed::gather<<<blocks, packed::block_size, 0, stream>>>(
+        submap->get_device_view(), slots, keys_out, values_out, counter.data(),
+        empty_key_sentinel_, erased_key_sentinel_);
+    }
+    auto const written = counter.load_to_host({stream});
+    return {keys_out + written, values_out + written};
+  }
+#endif
   auto constexpr block_size = 128;
   auto constexpr stride     = 1;
 
@@ -394,6 +412,27 @@ void dynamic_map<Key, Value, Scope, Allocator>::contains(InputIt first,
   auto constexpr tile_size  = 4;
 
   auto const num_keys  = std::distance(first, last);
+  if (num_keys == 0) { return; }
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  namespace packed = detail::dynamic_gfx938;
+  if constexpr (packed::supports_packed_probe<Key, Value, Hash, KeyEqual, Scope>) {
+    if (submaps_.size() <= 2) {
+      bool const two = submaps_.size() == 2;
+      auto& a = *submaps_[0];
+      auto& b = *submaps_[two ? 1 : 0];
+      if (packed::supports_extent(a.get_capacity()) && packed::supports_extent(b.get_capacity())) {
+        atomic_ctr_type* const none = nullptr;
+        packed::query<false, true><<<packed::packed_grid(num_keys), packed::block_size, 0, stream>>>(
+          first, num_keys, output_begin, a.get_device_view(), b.get_device_view(),
+          packed::slot_extent{static_cast<std::uint32_t>(a.get_capacity())},
+          packed::slot_extent{static_cast<std::uint32_t>(b.get_capacity())}, two, hash,
+          empty_key_sentinel_, erased_key_sentinel_, empty_value_sentinel_, none, none);
+        CUCO_CUDA_TRY(cudaDeviceSynchronize());
+        return;
+      }
+    }
+  }
+#endif
   auto const grid_size = (tile_size * num_keys + stride * block_size - 1) / (stride * block_size);
 
   detail::contains<block_size, tile_size><<<grid_size, block_size, 0, stream>>>(

@@ -139,6 +139,19 @@ class dynamic_map {
   template <class InputIt>
   void insert_or_assign(InputIt first, InputIt last, cuda::stream_ref stream = {});
 
+  /**
+   * @brief Inserts missing keys and returns each mapped value and insertion status.
+   */
+  template <class InputIt, class FoundIt, class InsertedIt>
+  void insert_and_find(InputIt first, InputIt last, FoundIt found, InsertedIt inserted,
+                       cuda::stream_ref stream = {});
+
+  /**
+   * @brief Inserts missing keys and applies the static-map callback to existing mapped values.
+   */
+  template <class InputIt, class Op>
+  void insert_or_apply(InputIt first, InputIt last, Op op, cuda::stream_ref stream = {});
+
   constexpr dynamic_map(Extent initial_capacity,
                         empty_key<Key> empty_key_sentinel,
                         empty_value<T> empty_value_sentinel,
@@ -153,12 +166,18 @@ class dynamic_map {
   template <class InputIt>
   void erase(InputIt first, InputIt last, cuda::stream_ref stream = {})
   {
+    if (first == last) { return; }
+    count_is_exact_ = false;
+    has_erased_slots_ = true;
     map_.erase(first, last, stream);
   }
 
   template <class InputIt>
   void erase_async(InputIt first, InputIt last, cuda::stream_ref stream = {})
   {
+    if (first == last) { return; }
+    count_is_exact_ = false;
+    has_erased_slots_ = true;
     map_.erase_async(first, last, stream);
   }
 
@@ -226,9 +245,12 @@ class dynamic_map {
   [[nodiscard]] auto hash_function() const noexcept { return map_.hash_function(); }
 
  private:
-  void reserve_for_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
+  void prepare_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
   map_type map_;
+  size_type size_bound_{};  ///< Upper bound on occupied slots after submitted writes.
+  bool count_is_exact_{true};
+  bool has_erased_slots_{false};
 };
 
 }  // namespace experimental
