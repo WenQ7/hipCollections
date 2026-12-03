@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <cuco/detail/static_multimap/gfx938_bucket.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/pair.cuh>
 
@@ -15,24 +16,6 @@
 #include <cstring>
 
 namespace cuco::detail::gfx938_multimap {
-
-// Construct on the host for a divisor >= 2. The high product gives the exact quotient or one less.
-struct bucket_divisor {
-  explicit constexpr bucket_divisor(std::uint32_t d)
-    : divisor{d}, reciprocal{static_cast<std::uint32_t>((std::uint64_t{1} << 32) / d)}
-  {
-  }
-
-  [[nodiscard]] __host__ __device__ constexpr std::uint32_t remainder(std::uint32_t hash) const
-  {
-    auto const quotient = static_cast<std::uint32_t>((std::uint64_t{hash} * reciprocal) >> 32);
-    auto const result   = hash - quotient * divisor;
-    return result >= divisor ? result - divisor : result;
-  }
-
-  std::uint32_t divisor;
-  std::uint32_t reciprocal;
-};
 
 template <int Threads, class InputIt, class OutputIt, class Counter, class View, class Hash, class Eq>
 CUCO_KERNEL __launch_bounds__(Threads) void retrieve(InputIt first,

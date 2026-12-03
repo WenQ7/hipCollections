@@ -54,7 +54,7 @@ CUCO_KERNEL void clear(RefType ref)
 }
 
 template <int32_t VectorSize, class RefType>
-CUCO_KERNEL void add_shmem_vectorized(typename RefType::value_type const* first,
+CUCO_KERNEL __launch_bounds__(256) void add_shmem_vectorized(typename RefType::value_type const* first,
                                       cuco::detail::index_type n,
                                       RefType ref)
 {
@@ -107,7 +107,7 @@ CUCO_KERNEL void add_shmem_vectorized(typename RefType::value_type const* first,
 }
 
 template <class InputIt, class RefType>
-CUCO_KERNEL void add_shmem(InputIt first, cuco::detail::index_type n, RefType ref)
+CUCO_KERNEL __launch_bounds__(256) void add_shmem(InputIt first, cuco::detail::index_type n, RefType ref)
 {
   using local_ref_type = typename RefType::template with_scope<cuda::thread_scope_block>;
 
@@ -132,7 +132,7 @@ CUCO_KERNEL void add_shmem(InputIt first, cuco::detail::index_type n, RefType re
 }
 
 template <class InputIt, class RefType>
-CUCO_KERNEL void add_gmem(InputIt first, cuco::detail::index_type n, RefType ref)
+CUCO_KERNEL __launch_bounds__(256) void add_gmem(InputIt first, cuco::detail::index_type n, RefType ref)
 {
   auto const loop_stride = cuco::detail::grid_stride();
   auto idx               = cuco::detail::global_thread_id();

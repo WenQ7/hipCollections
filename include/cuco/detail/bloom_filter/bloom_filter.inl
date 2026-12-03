@@ -128,11 +128,11 @@ __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::con
   InputIt first, InputIt last, OutputIt output_begin, cuda::stream_ref stream) const noexcept
 {
 #if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
-  // About seven submitted hashes per bit of a 32-bit word. The GPU still checks actual coverage.
+  // Submitted keys only select the algorithm. The GPU checks actual coverage.
   auto const blocks = static_cast<std::uint64_t>(ref_.block_extent());
-  if (blocks >= (1u << 22) && blocks <= (1u << 26) &&
+  if (blocks >= (1u << 20) && blocks <= (1u << 26) &&
       cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>{submitted_keys_}.load(
-        cuda::memory_order_relaxed) >= blocks * 224 &&
+        cuda::memory_order_relaxed) >= coverage_admission(blocks) &&
       ref_.impl_.try_bulk_coverage(first, last, output_begin, stream)) {
     return;
   }

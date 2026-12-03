@@ -25,6 +25,49 @@
 #include <thrust/sequence.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
+#include <catch2/catch_test_macros.hpp>
+#include <thrust/host_vector.h>
+#include <thrust/iterator/discard_iterator.h>
+#include <algorithm>
+#include <vector>
+
+TEST_CASE("gfx938 bulk multimap insert preserves every payload with seeded probing")
+{
+  using pair_type = cuco::pair<std::int32_t, std::int32_t>;
+  using hash = cuco::default_hash_function<std::int32_t>;
+  using probe = cuco::double_hashing<8, hash>;
+  cuco::experimental::static_multimap<std::int32_t, std::int32_t> map{
+    1024, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{-1},
+    {}, probe{hash{17}, hash{93}}};
+  thrust::host_vector<pair_type> rows(769);
+  for (std::int32_t i = 0; i < 769; ++i) { rows[i] = pair_type{i % 3 == 0 ? -7 : 42, i}; }
+  thrust::device_vector<pair_type> input = rows;
+  map.insert(input.begin(), input.begin() + 137);
+  map.insert(input.begin() + 137, input.end());
+  thrust::host_vector<std::int32_t> keys{-7, 42, 1234};
+  thrust::device_vector<std::int32_t> queries = keys;
+  auto discard = thrust::make_discard_iterator();
+  pair_type const guard{-17, -93};
+  thrust::device_vector<pair_type> results(rows.size() + 2, guard);
+  auto begin = results.begin() + 1;
+  auto ends = map.retrieve(queries.begin(), queries.end(), discard, begin);
+  REQUIRE(static_cast<std::size_t>(ends.second - begin) == rows.size());
+  thrust::host_vector<pair_type> host = results;
+  REQUIRE(host.front() == guard);
+  REQUIRE(host.back() == guard);
+  std::vector<std::int32_t> ids;
+  for (std::size_t i = 1; i + 1 < host.size(); ++i) {
+    auto const id = host[i].second;
+    REQUIRE(id >= 0);
+    REQUIRE(static_cast<std::size_t>(id) < rows.size());
+    REQUIRE(host[i].first == rows[id].first);
+    ids.push_back(id);
+  }
+  std::sort(ids.begin(), ids.end());
+  for (std::int32_t i = 0; i < 769; ++i) { REQUIRE(ids[i] == i); }
+}
+#endif
 
 template <typename Map>
 void test_insert(Map& map, std::size_t num_keys)
