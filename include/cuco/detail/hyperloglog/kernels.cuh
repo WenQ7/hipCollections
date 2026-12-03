@@ -146,8 +146,8 @@ CUCO_KERNEL void add_if_shmem_vectorized(typename RefType::value_type const* fir
   ref.merge(block, local_ref);
 }
 
-template <int32_t VectorSize, class RefType>
-CUCO_KERNEL __launch_bounds__(256) void add_shmem_vectorized(typename RefType::value_type const* first,
+template <int32_t VectorSize, class RefType, int MaxThreads = 256>
+CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem_vectorized(typename RefType::value_type const* first,
                                       cuco::detail::index_type n,
                                       RefType ref)
 {
@@ -199,8 +199,8 @@ CUCO_KERNEL __launch_bounds__(256) void add_shmem_vectorized(typename RefType::v
   ref.merge(block, local_ref);
 }
 
-template <class InputIt, class RefType>
-CUCO_KERNEL __launch_bounds__(256) void add_shmem(InputIt first, cuco::detail::index_type n, RefType ref)
+template <class InputIt, class RefType, int MaxThreads = 256>
+CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem(InputIt first, cuco::detail::index_type n, RefType ref)
 {
   using local_ref_type = typename RefType::template with_scope<cuda::thread_scope_block>;
 
@@ -231,7 +231,11 @@ CUCO_KERNEL __launch_bounds__(256) void add_gmem(InputIt first, cuco::detail::in
   auto idx               = cuco::detail::global_thread_id();
 
   while (idx < n) {
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+    ref.template add<true>(*(first + idx));
+#else
     ref.add(*(first + idx));
+#endif
     idx += loop_stride;
   }
 }

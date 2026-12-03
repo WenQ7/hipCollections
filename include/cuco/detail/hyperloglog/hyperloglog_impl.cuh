@@ -178,6 +178,7 @@ class hyperloglog_impl {
    *
    * @param item The item to be counted
    */
+  template <bool CheckRegister = false>
   __device__ constexpr void add(T const& item) noexcept
   {
     constexpr auto hash_bits = cuda::std::numeric_limits<hash_value_type>::digits;
@@ -186,7 +187,7 @@ class hyperloglog_impl {
     auto const w_padding = hash_value_type{1} << static_cast<hash_value_type>(this->precision_ - 1);
     auto const zeroes = cuda::std::countl_zero((h << this->precision_) | w_padding) + 1;  // __clz
 
-    this->update_max(reg, zeroes);
+    this->update_max<CheckRegister>(reg, zeroes);
   }
 
   /**
@@ -206,78 +207,73 @@ class hyperloglog_impl {
     auto const num_items = cuco::detail::distance(first, last);
     if (num_items == 0) { return; }
 
-    int grid_size         = 0;
-    int block_size        = 0;
     auto const shmem_bytes = sketch_bytes();
-    void const* kernel    = nullptr;
-
-    // In case the input iterator represents a contiguous memory segment we can employ efficient
-    // vectorized loads
-    if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
-      auto const ptr                  = thrust::raw_pointer_cast(&first[0]);
-      auto constexpr max_vector_bytes = 32;
-      auto const alignment =
-        1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | max_vector_bytes);
-      auto const vector_size = alignment / sizeof(value_type);
-
-      switch (vector_size) {
-        case 2:
-          kernel = reinterpret_cast<void const*>(
-            cuco::hyperloglog_ns::detail::add_shmem_vectorized<2, hyperloglog_impl>);
-          break;
-        case 4:
-          kernel = reinterpret_cast<void const*>(
-            cuco::hyperloglog_ns::detail::add_shmem_vectorized<4, hyperloglog_impl>);
-          break;
-        case 8:
-          kernel = reinterpret_cast<void const*>(
-            cuco::hyperloglog_ns::detail::add_shmem_vectorized<8, hyperloglog_impl>);
-          break;
-        case 16:
-          kernel = reinterpret_cast<void const*>(
-            cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl>);
-          break;
-      };
-    }
-
-    if (kernel != nullptr and this->try_reserve_shmem(kernel, shmem_bytes)) {
+    auto launch_shared = [&](auto thread_limit) {
+      constexpr int threads = decltype(thread_limit)::value;
+      void const* kernel = nullptr;
       if constexpr (thrust::is_contiguous_iterator_v<InputIt>) {
-        // We make use of the occupancy calculator to get the minimum number of blocks which still
-        // saturates the GPU. This reduces the shmem initialization overhead and atomic contention
-        // on the final register array during the merge phase.
-        CUCO_CUDA_TRY(
-          cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, shmem_bytes, 256));
-
-        auto const ptr      = thrust::raw_pointer_cast(&first[0]);
-        void* kernel_args[] = {
-          (void*)(&ptr),  // TODO can't use reinterpret_cast since it can't cast away const
-          (void*)(&num_items),
-          reinterpret_cast<void*>(this)};
-        CUCO_CUDA_TRY(
-          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, shmem_bytes, stream.get()));
+        auto const ptr = thrust::raw_pointer_cast(&first[0]);
+        auto const alignment =
+          1 << cuda::std::countr_zero(reinterpret_cast<cuda::std::uintptr_t>(ptr) | 32);
+        switch (alignment / sizeof(value_type)) {
+          case 2:
+            kernel = reinterpret_cast<void const*>(
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<2, hyperloglog_impl, threads>);
+            break;
+          case 4:
+            kernel = reinterpret_cast<void const*>(
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<4, hyperloglog_impl, threads>);
+            break;
+          case 8:
+            kernel = reinterpret_cast<void const*>(
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<8, hyperloglog_impl, threads>);
+            break;
+          case 16:
+            kernel = reinterpret_cast<void const*>(
+              cuco::hyperloglog_ns::detail::add_shmem_vectorized<16, hyperloglog_impl, threads>);
+            break;
+        }
+        if (kernel != nullptr && this->try_reserve_shmem(kernel, shmem_bytes)) {
+          int grid_size = 0, block_size = 0;
+          CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(
+            &grid_size, &block_size, kernel, shmem_bytes, threads));
+          void* args[] = {(void*)(&ptr), (void*)(&num_items), static_cast<void*>(this)};
+          CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, shmem_bytes, stream.get()));
+          return true;
+        }
       }
-    } else {
       kernel = reinterpret_cast<void const*>(
-        cuco::hyperloglog_ns::detail::add_shmem<InputIt, hyperloglog_impl>);
-      void* kernel_args[] = {(void*)(&first), (void*)(&num_items), reinterpret_cast<void*>(this)};
-      if (this->try_reserve_shmem(kernel, shmem_bytes)) {
-        CUCO_CUDA_TRY(
-          cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, shmem_bytes, 256));
+        cuco::hyperloglog_ns::detail::add_shmem<InputIt, hyperloglog_impl, threads>);
+      if (!this->try_reserve_shmem(kernel, shmem_bytes)) { return false; }
+      int grid_size = 0, block_size = 0;
+      CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(
+        &grid_size, &block_size, kernel, shmem_bytes, threads));
+      void* args[] = {(void*)(&first), (void*)(&num_items), static_cast<void*>(this)};
+      CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, shmem_bytes, stream.get()));
+      return true;
+    };
 
-        CUCO_CUDA_TRY(
-          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, shmem_bytes, stream.get()));
-      } else {
-        // Computes sketch directly in global memory. (Fallback path in case there is not enough
-        // shared memory avalable)
-        kernel = reinterpret_cast<void const*>(
-          cuco::hyperloglog_ns::detail::add_gmem<InputIt, hyperloglog_impl>);
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+    int device = -1, shared_per_cu = 0, max_threads = 0;
+    CUCO_CUDA_TRY(hipGetDevice(&device));
+    CUCO_CUDA_TRY(hipDeviceGetAttribute(
+      &shared_per_cu, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, device));
+    CUCO_CUDA_TRY(hipDeviceGetAttribute(&max_threads, hipDeviceAttributeMaxThreadsPerBlock, device));
+    // When LDS limits the number of resident blocks, use more waves per block.
+    auto const local_budget = static_cast<std::size_t>(shared_per_cu);
+    if (max_threads >= 1024 && shared_per_cu > 0 && shmem_bytes > local_budget / 4 &&
+        shmem_bytes <= local_budget) {
+      if (launch_shared(cuda::std::integral_constant<int, 1024>{})) { return; }
+    } else
+#endif
+    if (launch_shared(cuda::std::integral_constant<int, 256>{})) { return; }
 
-        CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, 0, 256));
-
-        CUCO_CUDA_TRY(
-          cudaLaunchKernel(kernel, grid_size, block_size, kernel_args, 0, stream.get()));
-      }
-    }
+    auto const kernel = reinterpret_cast<void const*>(
+      cuco::hyperloglog_ns::detail::add_gmem<InputIt, hyperloglog_impl>);
+    int grid_size = 0, block_size = 0;
+    CUCO_CUDA_TRY(cudaOccupancyMaxPotentialBlockSize(&grid_size, &block_size, kernel, 0, 256));
+    void* args[] = {(void*)(&first), (void*)(&num_items), static_cast<void*>(this)};
+    CUCO_CUDA_TRY(cudaLaunchKernel(kernel, grid_size, block_size, args, 0, stream.get()));
   }
 
   /**
@@ -689,9 +685,14 @@ class hyperloglog_impl {
    * @param i Register index
    * @param value New value
    */
+  template <bool CheckRegister = false>
   __device__ constexpr void update_max(int i, register_type value) noexcept
   {
     cuda::atomic_ref<register_type, Scope> register_ref(this->sketch_[i]);
+    if constexpr (CheckRegister) {
+      // Registers only increase during an add. A smaller value never requires a global atomic RMW.
+      if (register_ref.load(cuda::memory_order_relaxed) >= value) { return; }
+    }
     register_ref.fetch_max(value, cuda::memory_order_relaxed);
   }
 
