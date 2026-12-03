@@ -104,6 +104,8 @@ class default_filter_policy_impl {
     #endif
   }
 
+  __host__ __device__ constexpr std::uint32_t pattern_bits() const noexcept { return pattern_bits_; }
+
   __device__ constexpr hash_result_type hash(hash_argument_type const& key) const
   {
     return hash_(key);

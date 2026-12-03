@@ -62,7 +62,8 @@ template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class
 __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::clear(
   cuda::stream_ref stream)
 {
-  ref_.clear(stream);
+  clear_async(stream);
+  stream.wait();
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
@@ -70,6 +71,10 @@ __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::cle
   cuda::stream_ref stream)
 {
   ref_.clear_async(stream);
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>{submitted_keys_}.store(
+    0, cuda::memory_order_relaxed);
+#endif
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
@@ -77,7 +82,8 @@ template <class InputIt>
 __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::add(
   InputIt first, InputIt last, cuda::stream_ref stream)
 {
-  ref_.add(first, last, stream);
+  add_async(first, last, stream);
+  stream.wait();
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
@@ -86,6 +92,9 @@ __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::add
   InputIt first, InputIt last, cuda::stream_ref stream)
 {
   ref_.add_async(first, last, stream);
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  note_bulk_insert(cuco::detail::distance(first, last));
+#endif
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
@@ -109,7 +118,8 @@ template <class InputIt, class OutputIt>
 __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::contains(
   InputIt first, InputIt last, OutputIt output_begin, cuda::stream_ref stream) const
 {
-  ref_.contains(first, last, output_begin, stream);
+  contains_async(first, last, output_begin, stream);
+  stream.wait();
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class Policy, class Allocator>
@@ -117,6 +127,16 @@ template <class InputIt, class OutputIt>
 __host__ constexpr void bloom_filter<Key, Extent, Scope, Policy, Allocator>::contains_async(
   InputIt first, InputIt last, OutputIt output_begin, cuda::stream_ref stream) const noexcept
 {
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  // About seven submitted hashes per bit of a 32-bit word. The GPU still checks actual coverage.
+  auto const blocks = static_cast<std::uint64_t>(ref_.block_extent());
+  if (blocks >= (1u << 22) && blocks <= (1u << 26) &&
+      cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>{submitted_keys_}.load(
+        cuda::memory_order_relaxed) >= blocks * 224 &&
+      ref_.impl_.try_bulk_coverage(first, last, output_begin, stream)) {
+    return;
+  }
+#endif
   ref_.contains_async(first, last, output_begin, stream);
 }
 
