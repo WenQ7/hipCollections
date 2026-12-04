@@ -120,8 +120,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_upsert(first, last, incoming, stream);
-  count_is_exact_ = false;
+  if (prepare_upsert(first, last, incoming, stream)) { count_is_exact_ = false; }
   map_.insert_or_assign(first, last, stream);
 }
 
@@ -139,8 +138,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_upsert(first, last, incoming, stream);
-  count_is_exact_ = false;
+  if (prepare_upsert(first, last, incoming, stream)) { count_is_exact_ = false; }
   map_.insert_and_find(first, last, found, inserted, stream);
 }
 
@@ -158,8 +156,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  prepare_upsert(first, last, incoming, stream);
-  count_is_exact_ = false;
+  if (prepare_upsert(first, last, incoming, stream)) { count_is_exact_ = false; }
   map_.insert_or_apply(first, last, op, stream);
 }
 
@@ -172,7 +169,7 @@ template <typename Key,
           typename Allocator,
           typename Storage>
 template <class InputIt>
-void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::prepare_upsert(
+bool dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::prepare_upsert(
   [[maybe_unused]] InputIt first,
   [[maybe_unused]] InputIt last,
   cuco::detail::index_type incoming,
@@ -222,6 +219,8 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   }
 #endif
   prepare_insert(incoming, stream);
+  // The full membership pass can prove that the batch only updates existing keys.
+  return incoming != 0;
 }
 
 template <typename Key,

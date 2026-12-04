@@ -235,7 +235,14 @@ class dynamic_map {
     return map_.retrieve_all(keys, values, stream);
   }
 
-  [[nodiscard]] size_type size(cuda::stream_ref stream = {}) const { return map_.size(stream); }
+  [[nodiscard]] size_type size(cuda::stream_ref stream = {}) const
+  {
+    if (count_is_exact_ && !has_erased_slots_) {
+      stream.wait();
+      return size_bound_;
+    }
+    return map_.size(stream);
+  }
   [[nodiscard]] size_type capacity() const noexcept { return map_.capacity(); }
   [[nodiscard]] float load_factor(cuda::stream_ref stream = {}) const
   {
@@ -251,7 +258,7 @@ class dynamic_map {
   void prepare_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
   template <class InputIt>
-  void prepare_upsert(InputIt first, InputIt last, cuco::detail::index_type incoming,
+  bool prepare_upsert(InputIt first, InputIt last, cuco::detail::index_type incoming,
                       cuda::stream_ref stream);
 
   map_type map_;
