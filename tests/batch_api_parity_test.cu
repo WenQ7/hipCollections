@@ -8,7 +8,10 @@
 #include <cuco/static_set.cuh>
 #include <cuco/utility/reduction_functors.cuh>
 
+#include <thrust/device_ptr.h>
 #include <thrust/device_vector.h>
+#include <thrust/equal.h>
+#include <thrust/for_each.h>
 #include <thrust/host_vector.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -103,6 +106,39 @@ TEST_CASE("Bloom merge and intersection support owning and reference APIs")
   cuco::bloom_filter<int> incompatible{cuco::extent<std::size_t>{17}};
   CHECK_THROWS_AS(left.merge_async(incompatible), cuco::logic_error);
   CHECK_THROWS_AS(left.ref().intersect(incompatible.ref()), cuco::logic_error);
+}
+
+TEST_CASE("Bloom bulk writes match per-key insertion for default and wider patterns")
+{
+  using key_type = std::int64_t;
+  using hash_type = cuco::xxhash_64<key_type>;
+  using policy = cuco::default_filter_policy<hash_type, std::uint32_t, 8>;
+  using filter_type =
+    cuco::bloom_filter<key_type, cuco::extent<std::uint32_t>, cuda::thread_scope_device, policy>;
+  constexpr auto count = (1 << 20) + 17;
+  auto const first = thrust::make_counting_iterator(key_type{23});
+  for (auto const blocks : {32749u, 32768u}) {
+    for (auto const bits : {8u, 9u, 12u}) {
+      CAPTURE(blocks, bits);
+      auto const filter_policy = policy{bits, hash_type{91}};
+      filter_type bulk{blocks, {}, filter_policy};
+      filter_type scalar{blocks, {}, filter_policy};
+      auto ref = scalar.ref();
+      auto const insert = [ref] __device__(key_type key) mutable { ref.add(key); };
+      auto const actual = thrust::device_pointer_cast(bulk.data());
+      auto const expected = thrust::device_pointer_cast(scalar.data());
+      auto const words = blocks * policy::words_per_block;
+      thrust::for_each(first - 511, first, insert);
+      bulk.add(first - 511, first);
+
+      thrust::for_each(first, first + count, insert);
+      bulk.add(first, first + count);
+      CHECK(thrust::equal(actual, actual + words, expected));
+
+      bulk.ref().add(first, first + count);
+      CHECK(thrust::equal(actual, actual + words, expected));
+    }
+  }
 }
 
 TEST_CASE("Bloom bulk lookups preserve odd batches and nondefault patterns")

@@ -231,7 +231,7 @@ class bloom_filter_impl {
     }
   }
 
-  template <bool SampleExisting = false, class CG, class InputIt>
+  template <bool SampleExisting = false, bool SingleBit = false, class CG, class InputIt>
   __device__ void add(CG group, InputIt first, InputIt last)
   {
     namespace cg = cooperative_groups;
@@ -265,22 +265,22 @@ class bloom_filter_impl {
             *(first + num_keys / 2)};
           auto const hash  = policy_.hash(key);
           auto const block = policy_.block_index(hash, num_blocks_);
-          auto const mask  = policy_.word_pattern(hash, rank);
+          auto const mask  = add_word_mask<SingleBit>(hash, rank);
           auto word        = cuda::atomic_ref<word_type, thread_scope>{
             *(words_ + block * words_per_block + rank)};
           auto const present =
             __popcll(__ballot((word.load(cuda::memory_order_relaxed) & mask) == mask));
           auto const active = __popcll(__ballot(true));
           if (present * 4 >= active * 3) {
-            add_group<true>(group, first, num_keys);
+            add_group<true, SingleBit>(group, first, num_keys);
           } else {
-            add_group<false>(group, first, num_keys);
+            add_group<false, SingleBit>(group, first, num_keys);
           }
           return;
         }
       }
 #endif
-      add_group<true>(group, first, num_keys);
+      add_group<true, SingleBit>(group, first, num_keys);
     } else {  // subdivide given CG into multiple optimal CGs
       typename policy_type::hash_result_type hash_value;
       size_type block_index;
@@ -305,7 +305,7 @@ class bloom_filter_impl {
     }
   }
 
-  template <bool CheckExisting, class CG, class InputIt, class Size>
+  template <bool CheckExisting, bool SingleBit, class CG, class InputIt, class Size>
   __device__ void add_group(CG group, InputIt first, Size num_keys)
   {
     constexpr auto num_threads = tile_size_v<CG>;
@@ -322,13 +322,17 @@ class bloom_filter_impl {
       }
 
       for (uint32_t j = 0; (j < num_threads) and (i + j < num_keys); ++j) {
-        this->add_impl<CheckExisting>(
+        this->add_impl<CheckExisting, SingleBit>(
           group, group.shfl(hash_value, j), group.shfl(block_index, j));
       }
     }
   }
 
-  template <bool CheckExisting = true, class CG, class HashValue, class BlockIndex>
+  template <bool CheckExisting = true,
+            bool SingleBit = false,
+            class CG,
+            class HashValue,
+            class BlockIndex>
   __device__ void add_impl(CG group, HashValue const& hash_value, BlockIndex block_index)
   {
     constexpr auto num_threads = tile_size_v<CG>;
@@ -340,7 +344,7 @@ class bloom_filter_impl {
     } else if constexpr (num_threads == words_per_block) {
       auto atom_word = cuda::atomic_ref<word_type, thread_scope>{
         *(words_ + (block_index * words_per_block + rank))};
-      auto const mask = policy_.word_pattern(hash_value, rank);
+      auto const mask = add_word_mask<SingleBit>(hash_value, rank);
       if (!should_update_word(atom_word, mask)) { return; }
 #if defined(__gfx938__)
       if constexpr (CheckExisting && !policy_options::conditional_add && words_per_block == 8 &&
@@ -386,9 +390,6 @@ class bloom_filter_impl {
         [*this] __device__(key_type const key) mutable { this->add(key); },
         stream.get()));
     } else {
-      auto const num_keys = cuco::detail::distance(first, last);
-      if (num_keys == 0) { return; }
-
       auto constexpr block_size = 256;
       auto constexpr group_size = has_configured_layout ? add_optimal_cg_size() : 0;
       constexpr auto sample_existing =
@@ -398,14 +399,29 @@ class bloom_filter_impl {
 #else
         false;
 #endif
-      void const* kernel = reinterpret_cast<void const*>(
-        detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size,
-                                     sample_existing>);
-      auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
-
-      detail::bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size,
-                                   sample_existing>
-        <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
+      auto const launch = [&](auto single_bit_tag) {
+        constexpr auto single_bit = decltype(single_bit_tag)::value;
+        void const* kernel = reinterpret_cast<void const*>(
+          bloom_filter_ns::add<block_size,
+                               InputIt,
+                               bloom_filter_impl,
+                               group_size,
+                               sample_existing,
+                               single_bit>);
+        auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
+        bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size, sample_existing, single_bit>
+          <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
+      };
+#if defined(CUCO_GFX938_BLOOM_SAMPLE_ADD) && CUCO_GFX938_BLOOM_SAMPLE_ADD && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+      if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
+        if (policy_.pattern_bits() == words_per_block) {
+          launch(cuda::std::true_type{});
+          return;
+        }
+      }
+#endif
+      launch(cuda::std::false_type{});
     }
   }
 
@@ -736,6 +752,17 @@ class bloom_filter_impl {
 
  private:
   using policy_options = bloom_filter_policy_options<Policy>;
+
+  template <bool SingleBit, class HashValue>
+  [[nodiscard]] __device__ word_type add_word_mask(HashValue hash, unsigned word) const
+  {
+    if constexpr (SingleBit) {
+      // The default one-bit pattern uses consecutive five-bit slices of the hash.
+      return word_type{1} << (static_cast<unsigned>(hash >> (5 * word)) & 31u);
+    } else {
+      return policy_.word_pattern(hash, word);
+    }
+  }
 
   [[nodiscard]] __device__ static bool should_update_word(
     cuda::atomic_ref<word_type, Scope> const& atom_word, word_type mask)
