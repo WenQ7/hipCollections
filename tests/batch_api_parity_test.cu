@@ -523,6 +523,43 @@ TEST_CASE("Legacy dynamic map erases an odd batch across two large submaps")
   CHECK(map.get_size() == count - erased_count);
 }
 
+TEST_CASE("Legacy dynamic map finds an odd batch across two large submaps")
+{
+  using key_type = std::int32_t;
+  using pair = cuco::pair<key_type, key_type>;
+  constexpr auto slots = 1u << 24;
+  constexpr auto stored = 1 << 24;
+  constexpr auto count = 6'000'001;
+  constexpr key_type miss = -71;
+  constexpr key_type guard = -97;
+  auto const hash = cuco::default_hash_function<key_type>{239};
+  cuco::dynamic_map<key_type, key_type> map{
+    slots, cuco::empty_key<key_type>{-1}, cuco::empty_value<key_type>{miss}};
+  auto const keys = thrust::make_counting_iterator(key_type{0});
+  auto const pairs = thrust::make_transform_iterator(
+    keys, [] __device__(key_type key) { return pair{key, key + 37}; });
+  map.insert(pairs, pairs + stored, hash);
+  REQUIRE(map.get_size() == stored);
+
+  auto const queries = thrust::make_transform_iterator(keys, [] __device__(key_type i) {
+    if (i % 4 == 0) { return stored - 1 - i / 4; }
+    if (i % 4 == 1) { return i / 4; }
+    if (i % 4 == 2) { return stored + i; }
+    return key_type{-1};
+  });
+  thrust::device_vector<key_type> values(count + 2, guard);
+  map.find(queries, queries + count, values.begin() + 1, hash);
+  thrust::host_vector<key_type> found = values;
+  CHECK(found.front() == guard);
+  CHECK(found.back() == guard);
+  std::size_t mismatches = 0;
+  for (key_type i = 0; i < count; ++i) {
+    auto const expected = i % 4 == 0 ? stored + 36 - i / 4 : (i % 4 == 1 ? i / 4 + 37 : miss);
+    mismatches += found[i + 1] != expected;
+  }
+  CHECK(mismatches == 0);
+}
+
 TEST_CASE("Experimental dynamic map confirms upsert capacity with an exact count")
 {
   using pair = cuco::pair<int, int>;

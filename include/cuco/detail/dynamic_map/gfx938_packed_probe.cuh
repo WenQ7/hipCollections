@@ -563,9 +563,12 @@ void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b
     auto const slots = static_cast<std::uint64_t>(a_extent.size) + (two ? b_extent.size : 0);
     if constexpr (!Erase) {
       // Overlap reads for large working sets with enough queries to amortize the
-      // paired loop. Require a larger footprint when a second table can be probed.
+      // paired loop. Two large submaps benefit at lower query density because
+      // misses in the first submap introduce another dependent load.
       auto const min_slots = (two ? 32 : 6) * slots_per_l2;
-      if (n >= (1 << 20) && slots >= min_slots && static_cast<std::uint64_t>(n) >= slots / 4) {
+      auto const slots_per_query = two ? 6u : 4u;
+      if (n >= (1 << 20) && slots >= min_slots &&
+          static_cast<std::uint64_t>(n) >= slots / slots_per_query) {
         auto const pairs = n / 2 + n % 2;
         auto const grid = packed_grid<probe_width>(pairs);
         auto const keys_per_grid = static_cast<std::int64_t>(grid) * find_keys_per_block;
