@@ -6,12 +6,48 @@
 #include <cuco/detail/error.hpp>
 #include <cuco/detail/utils.hpp>
 
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+#if defined(__HIP_PLATFORM_NVIDIA__) || defined(__HIP_PLATFORM_NVCC__)
+#include <cub/block/block_reduce.cuh>
+#else
+#include <hipcub/block/block_reduce.hpp>
+namespace cub = hipcub;
+#endif
+#endif
+
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+namespace cuco::detail {
+
+template <int BlockSize, class InputIt, class Op, class Ref, class Counter>
+CUCO_KERNEL __launch_bounds__(BlockSize) void dynamic_map_counted_insert_or_apply(
+  InputIt first, cuco::detail::index_type count, Op op, Ref ref, Counter* counter)
+{
+  constexpr auto width = Ref::cg_size;
+  auto const tile =
+    cooperative_groups::tiled_partition<width>(cooperative_groups::this_thread_block());
+  auto const stride = cuco::detail::grid_stride() / width;
+  typename Ref::size_type inserted{};
+  for (auto i = cuco::detail::global_thread_id() / width; i < count; i += stride) {
+    using input_type       = typename cuda::std::iterator_traits<InputIt>::value_type;
+    input_type const value = *(first + i);
+    auto const added       = ref.insert_or_apply(tile, value, op);
+    inserted += added && tile.thread_rank() == 0;
+  }
+  using reduction = cub::BlockReduce<typename Ref::size_type, BlockSize>;
+  __shared__ typename reduction::TempStorage scratch;
+  auto const total = reduction(scratch).Sum(inserted);
+  if (threadIdx.x == 0 && total != 0) { counter->fetch_add(total, cuda::memory_order_relaxed); }
+}
+
+}  // namespace cuco::detail
+#endif
 
 namespace cuco::experimental {
 
@@ -156,7 +192,56 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 {
   auto const incoming = cuco::detail::distance(first, last);
   if (incoming == 0) { return; }
-  if (prepare_upsert(first, last, incoming, stream)) { count_is_exact_ = false; }
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  auto const previous_capacity = map_.capacity();
+#endif
+  auto const reserved = prepare_upsert(first, last, incoming, stream);
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  auto const was_exact = count_is_exact_;
+#endif
+  if (reserved != 0) { count_is_exact_ = false; }
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  if constexpr (map_type::cg_size == 4 &&
+                cuda::std::is_same_v<Allocator, cuco::cuda_allocator<value_type>>) {
+    // Near the growth boundary, counting successful inserts avoids another membership pass or
+    // rehash when a subsequent batch overlaps this one.
+    constexpr cuco::detail::index_type min_counted_batch = 1 << 21;
+    if (was_exact && !has_erased_slots_ && reserved != 0 && incoming >= min_counted_batch &&
+        previous_capacity == map_.capacity() &&
+        map_.capacity() / 2 - size_bound_ < static_cast<size_type>(incoming)) {
+      if (!upsert_counter_) {
+        upsert_counter_type* scratch{};
+        auto const status = cudaMalloc(&scratch, sizeof(upsert_counter_type));
+        if (status == cudaErrorMemoryAllocation) {
+          // Tracking the exact count is optional when the table already has space.
+          static_cast<void>(cudaGetLastError());
+        } else {
+          CUCO_CUDA_TRY(status);
+          upsert_counter_.reset(scratch);
+        }
+      }
+      if (upsert_counter_) {
+        static_assert(sizeof(upsert_counter_type) == sizeof(size_type));
+        auto* const counter = upsert_counter_.get();
+        CUCO_CUDA_TRY(cudaMemsetAsync(counter, 0, sizeof(size_type), stream.get()));
+        constexpr auto threads = cuco::detail::default_block_size();
+        auto const grid = cuco::detail::grid_size(incoming, map_type::cg_size, 1, threads);
+        cuco::detail::dynamic_map_counted_insert_or_apply<threads>
+          <<<grid, threads, 0, stream.get()>>>(
+            first, incoming, op, map_.ref(cuco::op::insert_or_apply), counter);
+        CUCO_CUDA_TRY(cudaGetLastError());
+        size_type inserted{};
+        CUCO_CUDA_TRY(cudaMemcpyAsync(
+          &inserted, counter, sizeof(inserted), cudaMemcpyDeviceToHost, stream.get()));
+        stream.wait();
+        CUCO_EXPECTS(inserted <= static_cast<size_type>(reserved), "Invalid upsert insertion count");
+        size_bound_ -= static_cast<size_type>(reserved) - inserted;
+        count_is_exact_ = true;
+        return;
+      }
+    }
+  }
+#endif
   map_.insert_or_apply(first, last, op, stream);
 }
 
@@ -169,7 +254,8 @@ template <typename Key,
           typename Allocator,
           typename Storage>
 template <class InputIt>
-bool dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::prepare_upsert(
+cuco::detail::index_type
+dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::prepare_upsert(
   [[maybe_unused]] InputIt first,
   [[maybe_unused]] InputIt last,
   cuco::detail::index_type incoming,
@@ -220,7 +306,7 @@ bool dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 #endif
   prepare_insert(incoming, stream);
   // The full membership pass can prove that the batch only updates existing keys.
-  return incoming != 0;
+  return incoming;
 }
 
 template <typename Key,

@@ -258,13 +258,26 @@ class dynamic_map {
   void prepare_insert(cuco::detail::index_type incoming, cuda::stream_ref stream);
 
   template <class InputIt>
-  bool prepare_upsert(InputIt first, InputIt last, cuco::detail::index_type incoming,
-                      cuda::stream_ref stream);
+  cuco::detail::index_type prepare_upsert(InputIt first,
+                                         InputIt last,
+                                         cuco::detail::index_type incoming,
+                                         cuda::stream_ref stream);
 
   map_type map_;
   size_type size_bound_{};  ///< Upper bound on live and erased slots after submitted writes.
   bool count_is_exact_{true};
   bool has_erased_slots_{false};
+
+#if defined(CUCO_GFX938_DYNAMIC_MAP) && CUCO_GFX938_DYNAMIC_MAP
+  using upsert_counter_type = cuda::atomic<size_type, Scope>;
+  struct upsert_counter_deleter {
+    void operator()(upsert_counter_type* counter) const noexcept
+    {
+      CUCO_ASSERT_CUDA_SUCCESS(cudaFree(counter));
+    }
+  };
+  std::unique_ptr<upsert_counter_type, upsert_counter_deleter> upsert_counter_;
+#endif
 };
 
 }  // namespace experimental
