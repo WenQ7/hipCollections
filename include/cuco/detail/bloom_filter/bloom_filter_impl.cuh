@@ -808,14 +808,17 @@ class bloom_filter_impl {
       constexpr auto blocks_per_l2 = (8u << 20) / (words_per_block * sizeof(word_type));
       auto const n = cuco::detail::distance(first, last);
       auto const blocks = static_cast<cuda::std::size_t>(num_blocks_);
+      auto const aligned_words = (reinterpret_cast<std::uintptr_t>(words_) & 7u) == 0;
+      auto const limit = (aligned_words ? 64u : 16u) * blocks_per_l2;
       // Two independent hashes per tile overlap reads once the batch is large
-      // and the filter occupies this range of working-set sizes.
-      if (n >= (1u << 20) && blocks >= 7 * blocks_per_l2 && blocks <= 16 * blocks_per_l2 &&
+      // and the filter occupies this range of working-set sizes. Packed loads coalesce
+      // both words in each lane and sustain this layout for larger filters.
+      if (n >= (1u << 20) && blocks >= 7 * blocks_per_l2 && blocks <= limit &&
           policy_.pattern_bits() == words_per_block) {
         constexpr auto threads = cuco::detail::default_block_size();
         auto const grid = cuco::detail::grid_size(n, 1, cuco::detail::default_stride(), threads);
         if (grid <= UINT32_MAX / threads) {
-          if ((reinterpret_cast<std::uintptr_t>(words_) & 7u) == 0) {
+          if (aligned_words) {
             bloom_filter_ns::contains_interleaved_pairs<threads, true>
               <<<grid, threads, 0, stream.get()>>>(first, n, output_begin, *this);
           } else {
