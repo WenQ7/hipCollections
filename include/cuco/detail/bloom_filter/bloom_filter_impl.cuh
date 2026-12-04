@@ -445,7 +445,7 @@ class bloom_filter_impl {
             bool PairBatches = false,
             class CG,
             class InputIt>
-  __device__ void add(CG group, InputIt first, InputIt last)
+  __device__ void add(CG group, InputIt first, InputIt last, bool coalesce_runs = false)
   {
     namespace cg = cooperative_groups;
 
@@ -485,15 +485,15 @@ class bloom_filter_impl {
             __popcll(__ballot((word.load(cuda::memory_order_relaxed) & mask) == mask));
           auto const active = __popcll(__ballot(true));
           if (present * 4 >= active * 3) {
-            add_group<true, SingleBit, PairBatches>(group, first, num_keys);
+            add_group<true, SingleBit, PairBatches>(group, first, num_keys, coalesce_runs);
           } else {
-            add_group<false, SingleBit, PairBatches>(group, first, num_keys);
+            add_group<false, SingleBit, PairBatches>(group, first, num_keys, coalesce_runs);
           }
           return;
         }
       }
 #endif
-      add_group<true, SingleBit, PairBatches>(group, first, num_keys);
+      add_group<true, SingleBit, PairBatches>(group, first, num_keys, coalesce_runs);
     } else {  // subdivide given CG into multiple optimal CGs
       typename policy_type::hash_result_type hash_value;
       size_type block_index;
@@ -528,7 +528,8 @@ class bloom_filter_impl {
   }
 
   template <bool CheckExisting, bool SingleBit, bool PairBatches, class CG, class InputIt, class Size>
-  __device__ void add_group(CG group, InputIt first, Size num_keys)
+  __device__ void add_group(CG group, InputIt first, Size num_keys,
+                            [[maybe_unused]] bool coalesce_runs)
   {
     constexpr auto num_threads = tile_size_v<CG>;
     typename policy_type::hash_result_type hash_value{};
@@ -547,10 +548,32 @@ class bloom_filter_impl {
         }
       };
 
+      // A folded key already set the same bits. Remember it across neighboring pairs.
+      [[maybe_unused]] unsigned coalescing_attempts = coalesce_runs ? 4 : 0;
+      [[maybe_unused]] input_type last_folded{};
+      [[maybe_unused]] bool folded = false;
+
       // Prepare two complete batches before issuing their updates in input order.
       for (; i < paired_end; i += 2 * num_threads) {
         input_type const first_key{*(first + i + rank)};
         input_type const second_key{*(first + i + rank + num_threads)};
+        if constexpr (cuda::std::is_integral_v<input_type>) {
+          if (coalescing_attempts != 0) {
+            auto const common = group.shfl(first_key, 0);
+            // Keep the choice uniform across the wave so varied tiles use the original schedule.
+            if (__ballot(first_key != common || second_key != common) == 0) {
+              if (!folded || common != last_folded) {
+                auto const hash = policy_.hash(common);
+                this->add_impl<CheckExisting, SingleBit>(
+                  group, hash, policy_.block_index(hash, num_blocks_));
+                last_folded = common;
+                folded = true;
+              }
+              continue;
+            }
+            --coalescing_attempts;
+          }
+        }
         auto const first_hash   = policy_.hash(first_key);
         auto const second_hash  = policy_.hash(second_key);
         auto const first_block  = policy_.block_index(first_hash, num_blocks_);

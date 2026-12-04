@@ -86,6 +86,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
   auto const n_tiles        = gridDim.x * BlockSize / tile_size;
   auto const items_per_tile = cuco::detail::int_div_ceil(n, n_tiles);
   auto const tile_start     = tile_idx * items_per_tile;
+  [[maybe_unused]] bool coalesce_runs = false;
 
   if constexpr (Striped) {
     using index_type = cuco::detail::index_type;
@@ -123,13 +124,26 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
       ref.template add<SampleExisting, SingleBit, PairBatches>(tile, input, input + items);
       return;
     }
+
+    if constexpr (PairBatches) {
+      auto const count_runs = [&](index_type start) {
+        auto const key      = static_cast<unsigned long long>(*(first + start + lane));
+        auto const previous = __shfl_up(key, 1, width);
+        return __popcll(__ballot(lane == 0 || key != previous));
+      };
+      // Only try coalescing when both ends of the wave's range contain long runs.
+      constexpr auto max_sampled_runs = width / (2 * tile_size) + 1;
+      coalesce_runs = wave_items >= width &&
+                      count_runs(wave_start) <= max_sampled_runs &&
+                      count_runs(wave_start + wave_items - width) <= max_sampled_runs;
+    }
   }
   if (tile_start >= n) { return; }
   auto const tile_stop = (tile_start + items_per_tile < n) ? tile_start + items_per_tile : n;
   auto const tile = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
   if constexpr (SampleExisting || SingleBit) {
     ref.template add<SampleExisting, SingleBit, PairBatches>(
-      tile, first + tile_start, first + tile_stop);
+      tile, first + tile_start, first + tile_stop, coalesce_runs);
   } else {
     ref.add(tile, first + tile_start, first + tile_stop);
   }
