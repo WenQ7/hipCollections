@@ -59,6 +59,8 @@ namespace cub = hipcub;
 #include <cuda/std/iterator>
 #include <cuda/std/type_traits>
 #include <cuda/stream_ref>
+#include <thrust/iterator/constant_iterator.h>
+#include <thrust/type_traits/is_contiguous_iterator.h>
 
 namespace cuco::experimental::detail {
 
@@ -79,23 +81,64 @@ __device__ cuda::std::uint32_t lower_bound_index(cuda::std::uint32_t count, IsLe
 inline constexpr auto roaring_directory_entries = 256;
 inline constexpr auto roaring_directory_threads = 256;
 
-template <class Impl, class InputIt, class OutputIt>
+enum class roaring_directory_mode { sorted, direct, two_ranges };
+
+template <roaring_directory_mode Mode, class Impl, class InputIt, class OutputIt>
 CUCO_KERNEL __launch_bounds__(roaring_directory_threads) void roaring_directory_contains(
   Impl impl, InputIt first, cuda::std::int64_t count, OutputIt output)
 {
   __shared__ typename Impl::directory_entry entries[roaring_directory_entries];
-  auto const num_entries = impl.build_directory(entries);
+  auto const num_entries = [&] {
+    if constexpr (Mode == roaring_directory_mode::direct) {
+      return impl.build_direct_directory(entries);
+    } else if constexpr (Mode == roaring_directory_mode::two_ranges) {
+      return impl.build_two_range_directory(entries);
+    } else {
+      return impl.build_directory(entries);
+    }
+  }();
   __syncthreads();
 
+  auto const lookup = [&](auto key) {
+    if constexpr (Mode == roaring_directory_mode::direct) {
+      return impl.contains_direct_directory(key, entries, num_entries);
+    } else if constexpr (Mode == roaring_directory_mode::two_ranges) {
+      return impl.contains_two_range_directory(key, entries, num_entries);
+    } else {
+      return impl.contains_directory(key, entries, num_entries);
+    }
+  };
   auto const stride = static_cast<cuda::std::int64_t>(gridDim.x) * roaring_directory_threads;
-  auto const start = static_cast<cuda::std::int64_t>(blockIdx.x) * roaring_directory_threads +
-                     threadIdx.x;
-  for (auto i = start; i < count; i += stride) {
-    *(output + i) = impl.contains_directory(*(first + i), entries, num_entries);
+  auto i = static_cast<cuda::std::int64_t>(blockIdx.x) * roaring_directory_threads +
+           threadIdx.x;
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  using key_type = cuda::std::remove_cv_t<
+    typename cuda::std::iterator_traits<InputIt>::value_type>;
+  if constexpr (thrust::is_contiguous_iterator_v<InputIt> &&
+                thrust::is_contiguous_iterator_v<OutputIt> &&
+                cuda::std::is_integral_v<key_type> &&
+                (sizeof(key_type) == 4 || sizeof(key_type) == 8)) {
+    // Start the second coalesced load before the first directory search.
+    auto const pair_stride = 2 * stride;
+    auto const paired_end  = (count / pair_stride) * pair_stride;
+    for (; i < paired_end; i += pair_stride) {
+      key_type first_key  = *(first + i);
+      key_type second_key = *(first + i + stride);
+      asm volatile("" : "+v"(first_key), "+v"(second_key));
+      *(output + i)          = lookup(first_key);
+      *(output + i + stride) = lookup(second_key);
+    }
+  }
+#endif
+  for (; i < count; i += stride) {
+    *(output + i) = lookup(*(first + i));
   }
 }
 
-template <class Impl, class InputIt, class OutputIt>
+template <roaring_directory_mode Mode = roaring_directory_mode::sorted,
+          class Impl,
+          class InputIt,
+          class OutputIt>
 __host__ void launch_roaring_directory(Impl impl,
                                        InputIt first,
                                        cuda::std::int64_t count,
@@ -105,7 +148,7 @@ __host__ void launch_roaring_directory(Impl impl,
   constexpr auto items_per_block = 8 * roaring_directory_threads;
   auto const full_grid = count / items_per_block + (count % items_per_block != 0);
   auto const grid = cuda::std::min<cuda::std::int64_t>(full_grid, 2048);
-  roaring_directory_contains<<<grid, roaring_directory_threads, 0, stream.get()>>>(
+  roaring_directory_contains<Mode><<<grid, roaring_directory_threads, 0, stream.get()>>>(
     impl, first, count, output);
 }
 
@@ -132,6 +175,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
 
   // Array containers use their cardinality. Zero denotes a bitset.
   static constexpr cuda::std::uint16_t run_container_kind = 0xffff;
+  static constexpr cuda::std::uint16_t unused_container_kind = 0xfffe;
 
   __host__ __device__ roaring_bitmap_impl(storage_ref_type const& storage_ref)
     : storage_ref_{storage_ref},
@@ -168,13 +212,18 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     auto const count = cuda::std::distance(first, last);
 #if defined(CUCO_GFX938_ROARING_DIRECTORY) && CUCO_GFX938_ROARING_DIRECTORY
     auto const& metadata = storage_ref_.metadata();
-    auto const contiguous =
-      metadata.last_container_key - metadata.first_container_key == metadata.num_containers - 1;
+    auto const span = metadata.last_container_key - metadata.first_container_key;
+    auto const contiguous = span == metadata.num_containers - 1;
     // Building one directory per block pays off for large batches that would
     // otherwise search container keys or decode implicit offsets per query.
     if (!empty() && count >= (1 << 21) && metadata.num_containers <= roaring_directory_entries &&
         (!contiguous || metadata.container_offsets == 0)) {
-      launch_roaring_directory(*this, first, count, contained, stream);
+      if (!contiguous && span < roaring_directory_entries) {
+        launch_roaring_directory<roaring_directory_mode::direct>(
+          *this, first, count, contained, stream);
+      } else {
+        launch_roaring_directory(*this, first, count, contained, stream);
+      }
       return;
     }
 #endif
@@ -224,6 +273,37 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
       entries[i] = describe_container(i);
     }
     return size;
+  }
+
+  __device__ cuda::std::uint32_t build_direct_directory(directory_entry* entries) const
+  {
+    auto const& metadata = storage_ref_.metadata();
+    auto const span = static_cast<cuda::std::uint32_t>(
+      metadata.last_container_key - metadata.first_container_key) + 1;
+    for (auto i = threadIdx.x; i < span; i += blockDim.x) {
+      entries[i] = {0, 0, unused_container_kind};
+    }
+    __syncthreads();
+    auto const size = static_cast<cuda::std::uint32_t>(metadata.num_containers);
+    for (auto i = threadIdx.x; i < size; i += blockDim.x) {
+      auto const entry = describe_container(i);
+      entries[entry.key - metadata.first_container_key] = entry;
+    }
+    return span;
+  }
+
+  __device__ bool contains_direct_directory(cuda::std::uint32_t value,
+                                           directory_entry const* entries,
+                                           cuda::std::uint32_t span) const
+  {
+    auto const index = (value >> 16) - storage_ref_.metadata().first_container_key;
+    if (index >= span) { return false; }
+    auto const entry = entries[index];
+    return entry.kind != unused_container_kind &&
+           contains_described_container(storage_ref_.data() + entry.offset,
+                                        static_cast<cuda::std::uint16_t>(value),
+                                        entry.kind,
+                                        aligned_16_);
   }
 
   __device__ bool contains_directory(cuda::std::uint32_t value,
@@ -518,6 +598,11 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     bool aligned;
   };
 
+  struct two_range_layout {
+    cuda::std::uint32_t first_size;
+    cuda::std::uint32_t total_size;
+  };
+
   __host__ __device__ roaring_bitmap_impl(storage_ref_type const& storage_ref)
     : storage_ref_{storage_ref}
   {
@@ -549,7 +634,16 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     auto const& metadata = storage_ref_.metadata();
     if (!empty() && count >= (1 << 20) && metadata.num_containers > 0 &&
         metadata.num_containers <= roaring_directory_entries && metadata.num_buckets <= 32) {
-      launch_roaring_directory(*this, first, count, contained, stream);
+      auto const first_end = (static_cast<cuda::std::uint64_t>(metadata.first_bucket_key) << 16) |
+                             metadata.first_bucket_containers.last;
+      auto const last_start = (static_cast<cuda::std::uint64_t>(metadata.last_bucket_key) << 16) |
+                              metadata.last_bucket_containers.first;
+      if (metadata.num_buckets == 2 && first_end + 1 < last_start) {
+        launch_roaring_directory<roaring_directory_mode::two_ranges>(
+          *this, first, count, contained, stream);
+      } else {
+        launch_roaring_directory(*this, first, count, contained, stream);
+      }
       return;
     }
 #endif
@@ -593,6 +687,45 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
       size += count;
     }
     return size;
+  }
+
+  __device__ two_range_layout build_two_range_directory(directory_entry* entries) const
+  {
+    auto const size = build_directory(entries);
+    auto const first_size = storage_ref_.buckets()[0].second.metadata().num_containers;
+    return {static_cast<cuda::std::uint32_t>(first_size), size};
+  }
+
+  __device__ bool contains_two_range_directory(cuda::std::uint64_t value,
+                                               directory_entry const* entries,
+                                               two_range_layout layout) const
+  {
+    auto const& metadata = storage_ref_.metadata();
+    auto const bucket = static_cast<cuda::std::uint32_t>(value >> 32);
+    auto const first_bucket = bucket == metadata.first_bucket_key;
+    if (!first_bucket && bucket != metadata.last_bucket_key) { return false; }
+
+    auto const range = first_bucket ? metadata.first_bucket_containers
+                                    : metadata.last_bucket_containers;
+    auto const key = static_cast<cuda::std::uint16_t>(value >> 16);
+    if (static_cast<cuda::std::uint32_t>(key - range.first) >
+        static_cast<cuda::std::uint32_t>(range.last - range.first)) {
+      return false;
+    }
+
+    auto const* bucket_entries = entries + (first_bucket ? 0 : layout.first_size);
+    auto const size = first_bucket ? layout.first_size : layout.total_size - layout.first_size;
+    auto const key_at = [&](auto i) {
+      return static_cast<cuda::std::uint16_t>(bucket_entries[i].prefix);
+    };
+    auto const index = lower_bound_index(size, [&](auto i) { return key_at(i) < key; });
+    if (index == size || key_at(index) != key) { return false; }
+
+    auto const& entry = bucket_entries[index];
+    return bucket_type::contains_described_container(entry.container,
+                                                     static_cast<cuda::std::uint16_t>(value),
+                                                     entry.kind,
+                                                     entry.aligned);
   }
 
   __device__ bool contains_directory(cuda::std::uint64_t value,
