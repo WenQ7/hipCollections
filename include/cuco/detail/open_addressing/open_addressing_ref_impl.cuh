@@ -37,6 +37,7 @@
 #include <cuco/detail/probing_scheme/probing_scheme_base.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/extent.cuh>
+#include <cuco/hash_functions.cuh>
 #include <cuco/pair.cuh>
 #include <cuco/probing_scheme.cuh>
 
@@ -1017,10 +1018,7 @@ class open_addressing_ref_impl {
     ProbeKey first_key,
     ProbeKey second_key) const noexcept
   {
-    auto first =
-      probing_scheme_.template make_iterator<bucket_size>(group, first_key, storage_ref_.extent());
-    auto second =
-      probing_scheme_.template make_iterator<bucket_size>(group, second_key, storage_ref_.extent());
+    auto [first, second] = make_find_probe_pair(group, first_key, second_key);
     auto bits_a = load_packed_find_bucket(*first);
     auto bits_b = load_packed_find_bucket(*second);
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1032,6 +1030,28 @@ class open_addressing_ref_impl {
   }
 
  private:
+  template <class Group, class ProbeKey>
+  [[nodiscard]] __device__ auto make_find_probe_pair(Group group,
+                                                     ProbeKey first,
+                                                     ProbeKey second) const noexcept
+  {
+    auto const extent = storage_ref_.extent();
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    using hash_type = cuco::default_hash_function<key_type>;
+    if constexpr (cg_size == 4 && bucket_size == 1 &&
+                  cuda::std::is_same_v<ProbeKey, key_type> &&
+                  (cuda::std::is_same_v<probing_scheme_type, cuco::linear_probing<4, hash_type>> ||
+                   cuda::std::is_same_v<probing_scheme_type, cuco::double_hashing<4, hash_type>>)) {
+      // Each half of the tile computes one probe, then broadcasts its start and stride.
+      auto const key   = group.thread_rank() < 2 ? first : second;
+      auto const probe = probing_scheme_.template make_iterator<bucket_size>(group, key, extent);
+      return cuda::std::pair{probe.broadcast_start(group, 0), probe.broadcast_start(group, 2)};
+    }
+#endif
+    return cuda::std::pair{probing_scheme_.template make_iterator<bucket_size>(group, first, extent),
+                          probing_scheme_.template make_iterator<bucket_size>(group, second, extent)};
+  }
+
   template <class Index>
   __device__ cuda::std::uint64_t load_packed_find_bucket(Index index) const noexcept
   {
