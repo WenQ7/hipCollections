@@ -13,6 +13,7 @@
 #include <thrust/equal.h>
 #include <thrust/for_each.h>
 #include <thrust/host_vector.h>
+#include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/sequence.h>
@@ -471,6 +472,55 @@ TEST_CASE("Legacy dynamic map writes every lookup in an odd-sized batch")
     mismatches += host[i + 1] != (i % 4 == 0 ? 173 : missing);
   }
   CHECK(mismatches == 0);
+}
+
+TEST_CASE("Legacy dynamic map erases an odd batch across two large submaps")
+{
+  using key_type = std::int32_t;
+  using pair = cuco::pair<key_type, key_type>;
+  constexpr auto slots = 12u << 20;
+  constexpr auto count = (1 << 23) + 3;
+  constexpr auto base = key_type{-20'000'000};
+  constexpr auto first_erased = base + (1 << 22) - 16;
+  constexpr auto erased_count = (count + 1) / 2;
+  constexpr auto last_erased = first_erased + erased_count - 1;
+  constexpr auto miss = key_type{-71};
+  auto const hash = cuco::default_hash_function<key_type>{239};
+  cuco::dynamic_map<key_type, key_type> map{
+    slots, cuco::empty_key<key_type>{-1}, cuco::empty_value<key_type>{miss},
+    cuco::erased_key<key_type>{-2}};
+  auto const keys = thrust::make_counting_iterator(base);
+  auto const pairs = thrust::make_transform_iterator(
+    keys, [] __device__(key_type key) { return pair{key, key + 17}; });
+  map.insert(pairs, pairs + count, hash);
+  REQUIRE(map.get_size() == count);
+  auto const capacity = map.get_capacity();
+  auto const repeated = thrust::make_constant_iterator(first_erased);
+  map.erase(repeated, repeated + count, hash);
+  CHECK(map.get_size() == count - 1);
+
+  auto const indices = thrust::make_counting_iterator(0);
+  auto const requests = thrust::make_transform_iterator(indices, [] __device__(int i) {
+    if (i % 2 == 0) { return first_erased + i / 2; }
+    if (i % 8 == 1) { return key_type{-1}; }
+    if (i % 8 == 3) { return key_type{-2}; }
+    if (i % 8 == 5) { return first_erased; }
+    return key_type{99};
+  });
+  map.erase(requests, requests + count, hash);
+  CHECK(map.get_size() == count - erased_count);
+  CHECK(map.get_capacity() == capacity);
+
+  auto const probes = device_values<key_type>(
+    {first_erased - 1, first_erased, last_erased, last_erased + 1, base + count - 1, 99});
+  thrust::device_vector<key_type> values(probes.size());
+  map.find(probes.begin(), probes.end(), values.begin(), hash);
+  thrust::host_vector<key_type> found = values;
+  CHECK((std::vector<key_type>(found.begin(), found.end()) ==
+         std::vector<key_type>{first_erased + 16, miss, miss, last_erased + 18, base + count + 16, miss}));
+
+  map.erase(requests, requests + count, hash);
+  CHECK(map.get_size() == count - erased_count);
 }
 
 TEST_CASE("Experimental dynamic map confirms upsert capacity with an exact count")

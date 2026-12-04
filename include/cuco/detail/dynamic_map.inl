@@ -282,11 +282,29 @@ void dynamic_map<Key, Value, Scope, Allocator>::erase(
         auto* const bc = b.num_successes_;
         CUCO_CUDA_TRY(cudaMemsetAsync(ac, 0, sizeof(atomic_ctr_type), stream));
         if (two) { CUCO_CUDA_TRY(cudaMemsetAsync(bc, 0, sizeof(atomic_ctr_type), stream)); }
-        packed::launch_query<true>(
-          first, num_keys, first, a.get_device_mutable_view(), b.get_device_mutable_view(),
-          packed::slot_extent{static_cast<std::uint32_t>(a.get_capacity())},
-          packed::slot_extent{static_cast<std::uint32_t>(b.get_capacity())}, two, hash,
-          empty_key_sentinel_, erased_key_sentinel_, empty_value_sentinel_, ac, bc, stream);
+        auto const av = a.get_device_mutable_view();
+        auto const bv = b.get_device_mutable_view();
+        auto const ae = packed::slot_extent{static_cast<std::uint32_t>(a.get_capacity())};
+        auto const be = packed::slot_extent{static_cast<std::uint32_t>(b.get_capacity())};
+        bool launched = false;
+#if !defined(__HIP_PLATFORM_NVIDIA__) && !defined(__HIP_PLATFORM_NVCC__)
+        // Release sorting storage after collecting both counters. Freeing it before the
+        // synchronization lets HIP reclaim the entire allocation during this call.
+        packed::erase_scratch scratch{nullptr, {stream}};
+        if constexpr (cuda::std::is_same_v<Allocator, cuco::cuda_allocator<char>>) {
+          if (two && ae.size == be.size) {
+            scratch = packed::try_erase_grouped(first, num_keys, av, bv, ae, hash,
+                                                empty_key_sentinel_, erased_key_sentinel_,
+                                                empty_value_sentinel_, ac, bc, stream);
+            launched = static_cast<bool>(scratch);
+          }
+        }
+#endif
+        if (!launched) {
+          packed::launch_query<true>(first, num_keys, first, av, bv, ae, be, two, hash,
+                                     empty_key_sentinel_, erased_key_sentinel_,
+                                     empty_value_sentinel_, ac, bc, stream);
+        }
         std::size_t removed[2]{};
         CUCO_CUDA_TRY(cudaMemcpyAsync(&removed[0], ac, sizeof(atomic_ctr_type),
                                     cudaMemcpyDeviceToHost, stream));

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cuco/detail/dynamic_map_kernels.cuh>
+#include <cuco/detail/error.hpp>
 #include <cuco/hash_functions.cuh>
 #include <cuco/pair.cuh>
 
@@ -13,8 +14,12 @@
 #include <cuda/std/functional>
 #include <cuda/std/type_traits>
 
+#include <thrust/device_ptr.h>
+#include <thrust/iterator/transform_iterator.h>
+
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 
 namespace cuco::detail::dynamic_gfx938 {
 
@@ -147,7 +152,8 @@ __device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint3
   }
 }
 
-template <bool Erase, bool Contains, int QueryWidth, class InputIt, class OutputIt,
+template <bool Erase, bool Contains, int QueryWidth, bool Contiguous = false,
+          class InputIt, class OutputIt,
           class View, class Hash, class Counter>
 CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t n, OutputIt output,
                                                      View a, View b, slot_extent a_extent,
@@ -158,11 +164,21 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
 {
   auto const tile = cooperative_groups::tiled_partition<QueryWidth>(
     cooperative_groups::this_thread_block());
-  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) / QueryWidth;
-  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size / QueryWidth;
+  constexpr auto queries_per_block = block_size / QueryWidth;
+  auto const rank = threadIdx.x / QueryWidth;
+  auto start = static_cast<std::int64_t>(blockIdx.x) * queries_per_block + rank;
+  auto stride = static_cast<std::int64_t>(gridDim.x) * queries_per_block;
+  auto limit = n;
+  if constexpr (Contiguous) {
+    auto const queries_per_chunk = ((n + stride - 1) / stride) * queries_per_block;
+    auto const begin = static_cast<std::int64_t>(blockIdx.x) * queries_per_chunk;
+    start = begin + rank;
+    stride = queries_per_block;
+    limit = cuda::std::min(n, begin + queries_per_chunk);
+  }
   std::uint64_t removed = 0;
 
-  for (auto i = start; i < n; i += stride) {
+  for (auto i = start; i < limit; i += stride) {
     auto const key = static_cast<std::int32_t>(*(first + i));
     auto const h = hash(key);
     auto const valid = key != empty && key != erased;
@@ -258,6 +274,158 @@ inline int packed_grid(std::int64_t n)
   auto const blocks = (n + tiles_per_block - 1) / tiles_per_block;
   return static_cast<int>(cuda::std::min<std::int64_t>(blocks, max_blocks));
 }
+
+#if !defined(__HIP_PLATFORM_NVIDIA__) && !defined(__HIP_PLATFORM_NVCC__)
+struct unpack_erase_key {
+  __host__ __device__ std::int32_t operator()(std::uint64_t record) const noexcept
+  {
+    return cuda::std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(record));
+  }
+};
+
+template <class InputIt, class Hash>
+CUCO_KERNEL __launch_bounds__(block_size) void pack_erase_keys(
+  InputIt first, std::int64_t n, slot_extent extent, Hash hash, std::uint64_t* records)
+{
+  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size;
+  for (auto i = static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x; i < n;
+       i += stride) {
+    auto const key = static_cast<std::int32_t>(*(first + i));
+    auto const index = extent.initial(hash(key));
+    records[i] = (std::uint64_t{index} << 32) | cuda::std::bit_cast<std::uint32_t>(key);
+  }
+}
+
+struct erase_scratch_deleter {
+  cudaStream_t stream;
+  void operator()(void* ptr) const noexcept { (void)hipFreeAsync(ptr, stream); }
+};
+
+using erase_scratch = std::unique_ptr<void, erase_scratch_deleter>;
+
+inline constexpr unsigned erase_sample_size = 2048;
+
+template <class InputIt, class View, class Hash, class Counter>
+CUCO_KERNEL __launch_bounds__(block_size) void sample_erase_working_set(
+  InputIt first,
+  std::int64_t n,
+  View a,
+  View b,
+  slot_extent extent,
+  Hash hash,
+  std::int32_t erased,
+  Counter* result)
+{
+  constexpr unsigned bitmap_words = 128;
+  __shared__ unsigned occupied[bitmap_words];
+  if (threadIdx.x < bitmap_words) { occupied[threadIdx.x] = 0; }
+  __syncthreads();
+
+  auto* const a_slots = packed_slots(a);
+  auto* const b_slots = packed_slots(b);
+  auto const step = static_cast<unsigned>(n / erase_sample_size);
+  unsigned deleted = 0;
+  for (auto i = threadIdx.x; i < erase_sample_size; i += block_size) {
+    // Sample once per stratum with a varying offset to avoid aliasing periodic input.
+    auto const offset = (i * 0x9e3779b9u + 0x85ebca6bu) % step;
+    auto const key = static_cast<std::int32_t>(*(first + i * step + offset));
+    auto const h = hash(key);
+    auto const bit = h & (bitmap_words * 32 - 1);
+    atomicOr(&occupied[bit / 32], 1u << (bit % 32));
+
+    auto const index = extent.initial(h);
+    auto const a_key = cuda::std::bit_cast<slot_value>(
+      slot_atomic{a_slots[index]}.load(cuda::memory_order_relaxed)).first;
+    auto const b_key = cuda::std::bit_cast<slot_value>(
+      slot_atomic{b_slots[index]}.load(cuda::memory_order_relaxed)).first;
+    deleted += static_cast<unsigned>(a_key == erased) + static_cast<unsigned>(b_key == erased);
+  }
+  __syncthreads();
+
+  // At most 2,048 set bits and 4,096 deleted slots, so both counts fit in 16 bits.
+  auto const set_bits = threadIdx.x < bitmap_words ? __popc(occupied[threadIdx.x]) : 0;
+  using reducer = cub::BlockReduce<unsigned, block_size>;
+  __shared__ typename reducer::TempStorage scratch;
+  auto const total = reducer(scratch).Sum((deleted << 16) | static_cast<unsigned>(set_bits));
+  if (threadIdx.x == 0) { result->store(total, cuda::memory_order_relaxed); }
+}
+
+template <class InputIt, class View, class Hash, class Counter>
+erase_scratch try_erase_grouped(InputIt first,
+                                std::int64_t n,
+                                View a,
+                                View b,
+                                slot_extent extent,
+                                Hash hash,
+                                std::int32_t empty,
+                                std::int32_t erased,
+                                std::int32_t miss,
+                                Counter* a_count,
+                                Counter* b_count,
+                                cudaStream_t stream)
+{
+  // Amortize staging across a large batch. Equal extents give the same initial slots
+  // in both submaps, so grouping by address makes both probe streams local.
+  if (n < (1 << 23) || n > INT32_MAX || extent.size < (12u << 20)) {
+    return erase_scratch{nullptr, {stream}};
+  }
+
+  sample_erase_working_set<<<1, block_size, 0, stream>>>(first, n, a, b, extent, hash, erased,
+                                                       a_count);
+  std::size_t sample = 0;
+  CUCO_CUDA_TRY(cudaMemcpyAsync(&sample, a_count, sizeof(sample), cudaMemcpyDeviceToHost, stream));
+  CUCO_CUDA_TRY(cudaStreamSynchronize(stream));
+  CUCO_CUDA_TRY(cudaMemsetAsync(a_count, 0, sizeof(Counter), stream));
+  // Concentrated queries already reuse nearby slots. Numerous tombstones lengthen probe
+  // sequences beyond the locality of the starting slots. The sample only chooses a kernel.
+  auto const set_bits = sample & 0xffffu;
+  auto const deleted = sample >> 16;
+  if (set_bits < erase_sample_size / 4 || deleted >= erase_sample_size / 6) {
+    return erase_scratch{nullptr, {stream}};
+  }
+
+  auto const group_bits = extent.size >= (1u << 25) ? 8 : (extent.size >= (1u << 24) ? 7 : 6);
+  auto const end_bit = 32 + cuda::std::bit_width(extent.size - 1);
+  auto const begin_bit = end_bit - group_bits;
+  auto const items = static_cast<int>(n);
+  std::size_t scratch_bytes = 0;
+  hipcub::DoubleBuffer<std::uint64_t> records{nullptr, nullptr};
+  CUCO_CUDA_TRY(hipcub::DeviceRadixSort::SortKeys(
+    nullptr, scratch_bytes, records, items, begin_bit, end_bit, stream));
+
+  constexpr std::uintptr_t alignment = 256;
+  auto const records_bytes = 2 * static_cast<std::size_t>(n) * sizeof(std::uint64_t);
+  void* arena = nullptr;
+  auto const status = hipMallocAsync(&arena, records_bytes + scratch_bytes + alignment - 1, stream);
+  if (status == hipErrorOutOfMemory || status == hipErrorNotSupported ||
+      status == hipErrorInvalidValue) {
+    (void)hipGetLastError();
+    return erase_scratch{nullptr, {stream}};
+  }
+  CUCO_CUDA_TRY(status);
+  erase_scratch storage{arena, {stream}};
+  auto* const input = static_cast<std::uint64_t*>(arena);
+  records = hipcub::DoubleBuffer<std::uint64_t>{input, input + n};
+  auto const scratch_begin = reinterpret_cast<std::uintptr_t>(input + 2 * n);
+  auto* const scratch =
+    reinterpret_cast<void*>((scratch_begin + alignment - 1) & ~(alignment - 1));
+
+  // Erase returns a count and is independent of key order. Keep the original key packed
+  // with its initial slot so the sort can move both in a single stream of records.
+  auto const grid = cuda::std::min<std::int64_t>((n + block_size - 1) / block_size, 8192);
+  pack_erase_keys<<<grid, block_size, 0, stream>>>(first, n, extent, hash, input);
+  CUCO_CUDA_TRY(hipGetLastError());
+  CUCO_CUDA_TRY(hipcub::DeviceRadixSort::SortKeys(
+    scratch, scratch_bytes, records, items, begin_bit, end_bit, stream));
+  auto const keys =
+    thrust::make_transform_iterator(thrust::device_pointer_cast(records.Current()), unpack_erase_key{});
+  query<true, false, probe_width, true>
+    <<<packed_grid<probe_width>(n), block_size, 0, stream>>>(
+      keys, n, keys, a, b, extent, extent, true, hash, empty, erased, miss, a_count, b_count);
+  CUCO_CUDA_TRY(hipGetLastError());
+  return storage;
+}
+#endif
 
 struct precomputed_hash {
   std::uint32_t value;
