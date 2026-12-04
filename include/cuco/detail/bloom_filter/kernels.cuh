@@ -51,7 +51,8 @@ template <int32_t BlockSize,
           class InputIt,
           class Ref,
           int32_t GroupSize = 0,
-          bool SampleExisting = false>
+          bool SampleExisting = false,
+          bool SingleBit = false>
 CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
                                                   cuco::detail::index_type n,
                                                   Ref ref)
@@ -81,8 +82,8 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
 
   auto const tile = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
 
-  if constexpr (SampleExisting) {
-    ref.template add<true>(tile, first + tile_start, first + tile_stop);
+  if constexpr (SampleExisting || SingleBit) {
+    ref.template add<SampleExisting, SingleBit>(tile, first + tile_start, first + tile_stop);
   } else {
     ref.add(tile, first + tile_start, first + tile_stop);
   }
