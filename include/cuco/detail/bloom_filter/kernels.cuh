@@ -205,7 +205,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
   }
 }
 
-template <int BlockSize, class InputIt, class OutputIt, class Ref>
+template <int BlockSize, bool PackedLoads = false, class InputIt, class OutputIt, class Ref>
 CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
   InputIt first, cuco::detail::index_type n, OutputIt output, Ref ref)
 {
@@ -214,7 +214,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
   auto const stride = cuco::detail::grid_stride();
   for (auto i = cuco::detail::global_thread_id() & ~cuco::detail::index_type{1}; i < n;
        i += stride) {
-    auto const matches = ref.contains_interleaved_pair(tile, first, i, n);
+    auto const matches = ref.template contains_interleaved_pair<PackedLoads>(tile, first, i, n);
     if constexpr (thrust::is_contiguous_iterator<OutputIt>::value) {
       using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
       if constexpr (cuda::std::is_same_v<value_type, bool> ||

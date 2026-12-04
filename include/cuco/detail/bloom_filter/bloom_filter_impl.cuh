@@ -585,8 +585,13 @@ class bloom_filter_impl {
         constexpr auto threads = cuco::detail::default_block_size();
         auto const grid = cuco::detail::grid_size(n, 1, cuco::detail::default_stride(), threads);
         if (grid <= UINT32_MAX / threads) {
-          bloom_filter_ns::contains_interleaved_pairs<threads>
-            <<<grid, threads, 0, stream.get()>>>(first, n, output_begin, *this);
+          if ((reinterpret_cast<std::uintptr_t>(words_) & 7u) == 0) {
+            bloom_filter_ns::contains_interleaved_pairs<threads, true>
+              <<<grid, threads, 0, stream.get()>>>(first, n, output_begin, *this);
+          } else {
+            bloom_filter_ns::contains_interleaved_pairs<threads>
+              <<<grid, threads, 0, stream.get()>>>(first, n, output_begin, *this);
+          }
           return;
         }
       }
@@ -596,7 +601,7 @@ class bloom_filter_impl {
     this->contains_if_async(first, last, always_true, cuda::std::identity{}, output_begin, stream);
   }
 
-  template <class CG, class InputIt>
+  template <bool PackedLoads = false, class CG, class InputIt>
   [[nodiscard]] __device__ unsigned contains_interleaved_pair(
     CG tile, InputIt first, cuco::detail::index_type i, cuco::detail::index_type n) const
   {
@@ -612,14 +617,34 @@ class bloom_filter_impl {
 
     // The lanes read adjacent words, and each 32-bit word has one selected bit.
     auto const check = [&](auto h, std::uint32_t index) {
-      auto const* data = words_ + static_cast<std::size_t>(index) * words_per_block + lane;
-      unsigned present = 1;
+      auto const* block_words = words_ + static_cast<std::size_t>(index) * words_per_block;
+      if constexpr (PackedLoads) {
+        static_assert(words_per_block == 8 && sizeof(word_type) == 4);
+        // Each lane reads a pair in each four-word half of the filter block.
+        auto const word = 2u * lane;
+        auto const read_pair = [](word_type const* ptr) {
+          cuda::std::array<word_type, 2> pair;
+          __builtin_memcpy(&pair, __builtin_assume_aligned(ptr, 8), sizeof(pair));
+          return pair;
+        };
+        auto const low_words  = read_pair(block_words + word);
+        auto const high_words = read_pair(block_words + word + 4);
+        auto const low_bits   = static_cast<unsigned>(h >> (5u * word));
+        auto const high_bits  = static_cast<unsigned>(h >> (20u + 5u * word));
+        return ((low_words[0] >> (low_bits & 31u)) &
+                (low_words[1] >> ((low_bits >> 5) & 31u)) &
+                (high_words[0] >> (high_bits & 31u)) &
+                (high_words[1] >> ((high_bits >> 5) & 31u))) & 1u;
+      } else {
+        auto const* data = block_words + lane;
+        unsigned present = 1;
 #pragma unroll
-      for (unsigned word = 0; word < 4; ++word) {
-        auto const bit = static_cast<unsigned>(h >> (5 * (2 * word + lane))) & 31u;
-        present &= data[2 * word] >> bit;
+        for (unsigned word = 0; word < 4; ++word) {
+          auto const bit = static_cast<unsigned>(h >> (5 * (2 * word + lane))) & 31u;
+          present &= data[2 * word] >> bit;
+        }
+        return present;
       }
-      return present;
     };
     auto const first_matches = check(hash0, block0);
     auto const second_matches = check(hash1, block1);
