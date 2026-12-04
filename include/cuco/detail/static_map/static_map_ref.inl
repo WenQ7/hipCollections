@@ -1230,6 +1230,14 @@ class operator_impl<
     ref_type& ref_ = static_cast<ref_type&>(*this);
     return ref_.impl_.insert_and_find(group, value);
   }
+
+  template <typename Value, typename ParentCG>
+  __device__ auto bulk_insert_and_find_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
+  {
+    auto& ref = static_cast<ref_type&>(*this);
+    return ref.impl_.insert_and_find_payload(group, value);
+  }
 };
 
 template <typename Key,

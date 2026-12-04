@@ -630,6 +630,21 @@ class open_addressing_ref_impl {
   __device__ cuda::std::pair<iterator, bool> insert_and_find(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
   {
+    return this->insert_and_find_group<false>(group, value);
+  }
+
+  template <typename Value, typename ParentCG>
+  __device__ auto insert_and_find_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
+  {
+    return this->insert_and_find_group<true>(group, value);
+  }
+
+ private:
+  template <bool ReturnPayload, typename Value, typename ParentCG>
+  __device__ auto insert_and_find_group(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
+  {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     // Spinning to ensure that the write to the value part took place requires
     // independent thread scheduling introduced with the Volta architecture.
@@ -643,6 +658,34 @@ class open_addressing_ref_impl {
     auto probing_iter =
       probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
     auto const init_idx = *probing_iter;
+
+    auto const select_slot = [&](value_type* slot, unsigned owner) -> value_type* {
+      if constexpr (ReturnPayload) {
+        return nullptr;
+      } else {
+        return reinterpret_cast<value_type*>(
+          group.shfl(reinterpret_cast<intptr_t>(slot), owner));
+      }
+    };
+    auto const found_existing = [&](value_type* slot, unsigned owner, value_type* selected) {
+      if constexpr (ReturnPayload) {
+        // Reuse the payload read by the owning lane after publication.
+        auto payload = this->empty_value_sentinel();
+        if (group.thread_rank() == owner) {
+          payload = this->wait_for_payload(slot->second, payload);
+        }
+        group.sync();
+        return cuda::std::pair{group.shfl(payload, owner), false};
+      } else {
+        if constexpr (has_payload) {
+          if (group.thread_rank() == owner) {
+            this->wait_for_payload(slot->second, this->empty_value_sentinel());
+          }
+        }
+        group.sync();
+        return cuda::std::pair{iterator{selected}, false};
+      }
+    };
 
     while (true) {
       auto const bucket_slots = storage_ref_[*probing_iter];
@@ -665,15 +708,7 @@ class open_addressing_ref_impl {
       auto const group_finds_equal = group.ballot(state == detail::equal_result::EQUAL);
       if (group_finds_equal) {
         auto const src_lane = cuco::detail::__FFS((lane_mask)group_finds_equal) - 1;
-        auto const res      = group.shfl(reinterpret_cast<intptr_t>(slot_ptr), src_lane);
-        if (static_cast<int>(group.thread_rank()) == src_lane) {
-          if constexpr (has_payload) {
-            // wait to ensure that the write to the value part also took place
-            this->wait_for_payload(slot_ptr->second, this->empty_value_sentinel());
-          }
-        }
-        group.sync();
-        return {iterator{reinterpret_cast<value_type*>(res)}, false};
+        return found_existing(slot_ptr, src_lane, select_slot(slot_ptr, src_lane));
       }
 
       auto const group_contains_available = group.ballot(state == detail::equal_result::AVAILABLE);
@@ -683,43 +718,43 @@ class open_addressing_ref_impl {
           this->match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index);
         if (existing != this->end()) {
           if constexpr (has_payload) {
-            if (group.thread_rank() == 0) {
-              this->wait_for_payload(existing->second, this->empty_value_sentinel());
-            }
-            group.sync();
+            return found_existing(&*existing, 0, &*existing);
+          } else {
+            return cuda::std::pair{existing, false};
           }
-          return {existing, false};
         }
-        auto const res      = group.shfl(reinterpret_cast<intptr_t>(slot_ptr), src_lane);
-        auto const status   = [&, target_idx = intra_bucket_index]() {
-          if (static_cast<int>(group.thread_rank()) != src_lane) { return insert_result::CONTINUE; }
+        auto* const selected = select_slot(slot_ptr, src_lane);
+        auto const status    = [&, target_idx = intra_bucket_index]() {
+          if (group.thread_rank() != src_lane) { return insert_result::CONTINUE; }
           return this->attempt_insert_stable(slot_ptr, bucket_slots[target_idx], val);
         }();
 
         switch (static_cast<insert_result>(group.shfl(to_underlying_t(status), src_lane))) {
           case insert_result::SUCCESS: {
             group.sync();
-            return {iterator{reinterpret_cast<value_type*>(res)}, true};
-          }
-          case insert_result::DUPLICATE: {
-            if (static_cast<int>(group.thread_rank()) == src_lane) {
-              if constexpr (has_payload) {
-                // wait to ensure that the write to the value part also took place
-                this->wait_for_payload(slot_ptr->second, this->empty_value_sentinel());
-              }
+            if constexpr (ReturnPayload) {
+              return cuda::std::pair{this->extract_payload(val), true};
+            } else {
+              return cuda::std::pair{iterator{selected}, true};
             }
-            group.sync();
-            return {iterator{reinterpret_cast<value_type*>(res)}, false};
           }
+          case insert_result::DUPLICATE: return found_existing(slot_ptr, src_lane, selected);
           default: continue;
         }
       } else {
         ++probing_iter;
-        if (*probing_iter == init_idx) { return {this->end(), false}; }
+        if (*probing_iter == init_idx) {
+          if constexpr (ReturnPayload) {
+            return cuda::std::pair{this->empty_value_sentinel(), false};
+          } else {
+            return cuda::std::pair{this->end(), false};
+          }
+        }
       }
     }
   }
 
+ public:
   /**
    * @brief Erases an element.
    *
@@ -2143,7 +2178,7 @@ class open_addressing_ref_impl {
    * @param sentinel The slot sentinel value
    */
   template <typename T>
-  __device__ void wait_for_payload(T& slot, T sentinel) const noexcept
+  __device__ T wait_for_payload(T& slot, T sentinel) const noexcept
   {
     auto ref = cuda::atomic_ref<T, Scope>{slot};
     T current;
@@ -2151,6 +2186,7 @@ class open_addressing_ref_impl {
     do {
       current = ref.load(cuda::std::memory_order_relaxed);
     } while (cuco::detail::bitwise_compare(current, sentinel));
+    return current;
   }
 
   [[nodiscard]] __device__ bool can_reuse_erased() const noexcept

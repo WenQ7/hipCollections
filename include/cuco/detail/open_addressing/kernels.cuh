@@ -654,20 +654,33 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_and_find(InputIt first,
       if (idx < n) {
         typename cuda::std::iterator_traits<InputIt>::value_type const insert_element{
           *(first + idx)};
-        auto const [iter, inserted] = ref.insert_and_find(tile, insert_element);
-        if (tile.thread_rank() == 0) {
-          // On success the inserted value is already available in the lane.
-          if constexpr (cuda::std::is_same_v<cuda::std::remove_cv_t<decltype(insert_element)>,
-                                              typename Ref::value_type>) {
-            if constexpr (has_payload) {
-              *(found_begin + idx) = inserted ? insert_element.second : output(iter);
-            } else {
-              *(found_begin + idx) = inserted ? insert_element : output(iter);
-            }
-          } else {
-            *(found_begin + idx) = output(iter);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (has_payload && cuda::std::is_integral_v<output_type> &&
+                      cuda::std::is_same_v<cuda::std::remove_cv_t<decltype(insert_element)>,
+                                           typename Ref::value_type>) {
+          auto const [found_value, inserted] = ref.bulk_insert_and_find_payload(tile, insert_element);
+          if (tile.thread_rank() == 0) {
+            *(found_begin + idx) = found_value;
+            *(inserted_begin + idx) = inserted;
           }
-          *(inserted_begin + idx) = inserted;
+        } else
+#endif
+        {
+          auto const [iter, inserted] = ref.insert_and_find(tile, insert_element);
+          if (tile.thread_rank() == 0) {
+            // On success the inserted value is already available in the lane.
+            if constexpr (cuda::std::is_same_v<cuda::std::remove_cv_t<decltype(insert_element)>,
+                                                typename Ref::value_type>) {
+              if constexpr (has_payload) {
+                *(found_begin + idx) = inserted ? insert_element.second : output(iter);
+              } else {
+                *(found_begin + idx) = inserted ? insert_element : output(iter);
+              }
+            } else {
+              *(found_begin + idx) = output(iter);
+            }
+            *(inserted_begin + idx) = inserted;
+          }
         }
       }
     }
