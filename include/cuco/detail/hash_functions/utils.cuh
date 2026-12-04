@@ -31,6 +31,12 @@ constexpr __host__ __device__ T load_chunk(U const* const data, Extent index) no
 
 constexpr __host__ __device__ std::uint32_t rotl32(std::uint32_t x, std::int8_t r) noexcept
 {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  if (!__builtin_is_constant_evaluated()) {
+    // Keep a rotate after multiplication as one instruction on gfx938.
+    return __builtin_amdgcn_alignbit(x, x, 32 - static_cast<unsigned>(r));
+  }
+#endif
   return (x << r) | (x >> (32 - r));
 }
 
