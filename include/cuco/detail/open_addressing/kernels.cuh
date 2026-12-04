@@ -472,6 +472,10 @@ template <typename Ref>
 inline constexpr bool bulk_find_payload_enabled<
   Ref, cuda::std::void_t<decltype(Ref::bulk_find_payload_enabled)>> = Ref::bulk_find_payload_enabled;
 
+struct unconditional_find {
+  __host__ __device__ constexpr bool operator()(bool) const noexcept { return true; }
+};
+
 /**
  * @brief Finds the equivalent container elements of all keys in the range `[first, first + n)`.
  *
@@ -519,6 +523,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_if_n(InputIt first,
   auto idx               = cuco::detail::global_thread_id() / CGSize;
 
   using output_type = typename find_buffer<Ref>::type;
+  using probe_key   = typename cuda::std::iterator_traits<InputIt>::value_type;
   __shared__ output_type output_buffer[BlockSize / CGSize];
 
   auto constexpr has_payload =
@@ -543,34 +548,41 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_if_n(InputIt first,
   while ((idx - thread_idx / CGSize) < n) {  // the whole thread block falls into the same iteration
     if constexpr (CGSize == 1) {
       if (idx < n) {
-        typename cuda::std::iterator_traits<InputIt>::value_type const key = *(first + idx);
-        auto const found                                                   = ref.find(key);
         /*
          * The ld.relaxed.gpu instruction causes L1 to flush more frequently, causing increased
          * sector stores from L2 to global memory. By writing results to shared memory and then
          * synchronizing before writing back to global, we no longer rely on L1, preventing the
          * increase in sector stores from L2 to global and improving performance.
          */
-        output_buffer[thread_idx] = pred(*(stencil + idx)) ? output(found) : sentinel;
+        auto value = sentinel;
+        if (pred(*(stencil + idx))) {
+          probe_key const key = *(first + idx);
+          value = output(ref.find(key));
+        }
+        output_buffer[thread_idx] = value;
       }
       block.sync();
       if (idx < n) { *(output_begin + idx) = output_buffer[thread_idx]; }
     } else {
       auto const tile = cg::tiled_partition<CGSize, cg::thread_block>(block);
       if (idx < n) {
-        typename cuda::std::iterator_traits<InputIt>::value_type const key = *(first + idx);
-        if constexpr (bulk_find_payload_enabled<Ref>) {
-          auto const value = ref.find_payload(tile, key);
-          if (tile.thread_rank() == 0) {
-            *(output_begin + idx) = pred(*(stencil + idx)) ? value : sentinel;
-          }
-        } else {
-          auto const found = ref.find(tile, key);
-
-          if (tile.thread_rank() == 0) {
-            *(output_begin + idx) = pred(*(stencil + idx)) ? output(found) : sentinel;
+        auto const writer = tile.thread_rank() == 0;
+        bool active       = true;
+        if constexpr (!cuda::std::is_same_v<Predicate, unconditional_find>) {
+          auto const selected = writer && static_cast<bool>(pred(*(stencil + idx)));
+          active = tile.shfl(static_cast<unsigned>(selected), 0) != 0;
+        }
+        output_type value = sentinel;
+        if (active) {
+          probe_key const key = *(first + idx);
+          if constexpr (bulk_find_payload_enabled<Ref>) {
+            value = ref.find_payload(tile, key);
+          } else {
+            auto const found = ref.find(tile, key);
+            if (writer) { value = output(found); }
           }
         }
+        if (writer) { *(output_begin + idx) = value; }
       }
     }
     idx += loop_stride;
@@ -598,22 +610,63 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_paired_if_n(
   constexpr auto tiles_per_block = BlockSize / CGSize;
   auto const stride = cuco::detail::grid_stride() / CGSize * 2;
   auto const block_start = static_cast<cuco::detail::index_type>(blockIdx.x) * tiles_per_block * 2;
+  auto const writer = tile.thread_rank() == 0;
+  auto const missing = ref.empty_value_sentinel();
   using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
   for (auto i = block_start + threadIdx.x / CGSize; i < n; i += stride) {
     auto const j = i + tiles_per_block;
-    probe_key const a = *(first + i);
-    if (j < n) {
+    auto const has_second = j < n;
+    bool probe_first = true;
+    bool probe_second = has_second;
+    if constexpr (!cuda::std::is_same_v<Predicate, unconditional_find>) {
+      // Keep one predicate evaluation per input and broadcast both decisions to the tile.
+      unsigned selected = 0;
+      if (writer) {
+        if (pred(*(stencil + i))) { selected |= 1u; }
+        if (has_second && static_cast<bool>(pred(*(stencil + j)))) { selected |= 2u; }
+      }
+      // Dense waves retain the paired load schedule and only mask the output.
+      constexpr auto dense_pairs = HIPCO_DEVICE_WAVEFRONT_SIZE / CGSize * 3 / 8;
+      if (__popcll(__ballot(selected == 3u)) >= dense_pairs) {
+        probe_key const a = *(first + i);
+        if (has_second) {
+          probe_key const b = *(first + j);
+          auto const [first_value, second_value] = ref.find_pair_payload(tile, a, b);
+          if (writer) {
+            *(result + i) = (selected & 1u) != 0 ? first_value : missing;
+            *(result + j) = (selected & 2u) != 0 ? second_value : missing;
+          }
+        } else {
+          auto const value = ref.find_payload(tile, a);
+          if (writer) { *(result + i) = (selected & 1u) != 0 ? value : missing; }
+        }
+        continue;
+      }
+      selected = tile.shfl(selected, 0);
+      probe_first = (selected & 1u) != 0;
+      probe_second = (selected & 2u) != 0;
+    }
+    auto value_a = missing;
+    auto value_b = missing;
+    if (probe_first && probe_second) {
+      probe_key const a = *(first + i);
       probe_key const b = *(first + j);
       auto const [first_value, second_value] = ref.find_pair_payload(tile, a, b);
-      if (tile.thread_rank() == 0) {
-        *(result + i) = pred(*(stencil + i)) ? first_value : ref.empty_value_sentinel();
-        *(result + j) = pred(*(stencil + j)) ? second_value : ref.empty_value_sentinel();
+      value_a = first_value;
+      value_b = second_value;
+    } else if (probe_first || probe_second) {
+      auto const index = probe_first ? i : j;
+      probe_key const key = *(first + index);
+      auto const value = ref.find_payload(tile, key);
+      if (probe_first) {
+        value_a = value;
+      } else {
+        value_b = value;
       }
-    } else {
-      auto const value = ref.find_payload(tile, a);
-      if (tile.thread_rank() == 0) {
-        *(result + i) = pred(*(stencil + i)) ? value : ref.empty_value_sentinel();
-      }
+    }
+    if (writer) {
+      *(result + i) = value_a;
+      if (has_second) { *(result + j) = value_b; }
     }
   }
 }
