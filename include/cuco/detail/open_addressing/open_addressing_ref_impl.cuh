@@ -488,14 +488,15 @@ class open_addressing_ref_impl {
         return result;
       }();
 
-      if constexpr (not allows_duplicates) {
-        // If the key is already in the container, return false
-        if (group.any(state == detail::equal_result::EQUAL)) { return false; }
-      }
-
-      auto const group_contains_available = group.ballot(state == detail::equal_result::AVAILABLE);
-      if (group_contains_available) {
-        auto const src_lane = cuco::detail::__FFS((lane_mask)group_contains_available) - 1;
+      auto const candidates =
+        group.ballot(allows_duplicates ? state == detail::equal_result::AVAILABLE
+                                       : state != detail::equal_result::UNEQUAL);
+      if (candidates) {
+        if constexpr (!allows_duplicates) {
+          // Check for duplicates before using an available lane from the combined mask.
+          if (group.any(state == detail::equal_result::EQUAL)) { return false; }
+        }
+        auto const src_lane = cuco::detail::__FFS((lane_mask)candidates) - 1;
         auto status         = insert_result::CONTINUE;
         if constexpr (SupportsErase && not allows_duplicates) {
           if (this->match_before_reuse(group, key, src_lane, bucket_slots, intra_bucket_index) !=
