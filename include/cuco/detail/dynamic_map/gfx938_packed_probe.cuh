@@ -485,9 +485,13 @@ void launch_insert(InputIt first, std::int64_t n, TargetView target, OtherView o
   }
 }
 
+inline constexpr int find_keys_per_tile = 2;
+inline constexpr int find_keys_per_block = block_size / probe_width * find_keys_per_tile;
+
 template <class InputIt, class OutputIt, class View, class Hash>
 CUCO_KERNEL __launch_bounds__(block_size) void find_pairs(InputIt first,
                                                            std::int64_t n,
+                                                           std::uint64_t chunk,
                                                            OutputIt output,
                                                            View a,
                                                            View b,
@@ -502,16 +506,14 @@ CUCO_KERNEL __launch_bounds__(block_size) void find_pairs(InputIt first,
   auto const tile = cooperative_groups::tiled_partition<probe_width>(
     cooperative_groups::this_thread_block());
   auto const lane = tile.thread_rank();
-  constexpr auto queries_per_tile = 2;
-  auto const start = (static_cast<std::int64_t>(blockIdx.x) * block_size + threadIdx.x) /
-                      probe_width * queries_per_tile;
-  auto const stride = static_cast<std::int64_t>(gridDim.x) * block_size /
-                       probe_width * queries_per_tile;
+  auto const begin = blockIdx.x * chunk;
+  auto const limit = cuda::std::min(static_cast<std::uint64_t>(n), begin + chunk);
+  auto const start = begin + (threadIdx.x / probe_width) * find_keys_per_tile;
   auto* a_slots = packed_slots(a);
   auto* b_slots = packed_slots(b);
 
-  for (auto i = start; i < n; i += stride) {
-    auto const has_second = i + 1 < n;
+  for (auto i = start; i < limit; i += find_keys_per_block) {
+    auto const has_second = i + 1 < limit;
     auto const key0       = static_cast<std::int32_t>(*(first + i));
     auto const key1       = has_second ? static_cast<std::int32_t>(*(first + i + 1)) : empty;
     auto const hash0      = hash(key0);
@@ -565,8 +567,13 @@ void launch_query(InputIt first, std::int64_t n, OutputIt output, View a, View b
       auto const min_slots = (two ? 32 : 6) * slots_per_l2;
       if (n >= (1 << 20) && slots >= min_slots && static_cast<std::uint64_t>(n) >= slots / 4) {
         auto const pairs = n / 2 + n % 2;
-        find_pairs<<<packed_grid<probe_width>(pairs), block_size, 0, stream>>>(
-          first, n, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss);
+        auto const grid = packed_grid<probe_width>(pairs);
+        auto const keys_per_grid = static_cast<std::int64_t>(grid) * find_keys_per_block;
+        auto const rounds = n / keys_per_grid + (n % keys_per_grid != 0);
+        // Keep each block's requests contiguous even when the grid is capped.
+        auto const chunk = static_cast<std::uint64_t>(rounds) * find_keys_per_block;
+        find_pairs<<<grid, block_size, 0, stream>>>(
+          first, n, chunk, output, a, b, a_extent, b_extent, two, hash, empty, erased, miss);
         return;
       }
     }
