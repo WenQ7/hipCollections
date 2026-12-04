@@ -75,6 +75,14 @@ inline constexpr bool has_erase_free_insert<
   Ref, cuda::std::void_t<decltype(Ref::erase_free_insert_enabled)>> = true;
 
 template <class Ref, class = void>
+inline constexpr bool uses_paired_insert = false;
+
+template <class Ref>
+inline constexpr bool uses_paired_insert<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_pair_insert_enabled)>> =
+  Ref::bulk_pair_insert_enabled;
+
+template <class Ref, class = void>
 inline constexpr bool uses_paired_contains = false;
 
 template <class Ref>
@@ -447,6 +455,26 @@ class open_addressing_impl {
     if (num_keys == 0) { return; }
 
     constexpr auto block_size = 256;
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+    if constexpr (uses_paired_insert<Ref> && cuda::std::is_same_v<input_type, value_type>) {
+      constexpr auto slots_per_l2 = (8u << 20) / sizeof(value_type);
+      auto const slots = storage_.capacity();
+      // Overlap probes for large batches on tables that exceed the gfx938 L2.
+      if (slots >= 2 * slots_per_l2 && num_keys >= (1u << 19) &&
+          static_cast<cuda::std::uint64_t>(num_keys) >= slots / 32 + (slots % 32 != 0) &&
+          cuco::detail::bitwise_compare(container_ref.erased_key_sentinel(),
+                                        container_ref.empty_key_sentinel())) {
+        auto const grid = cuco::detail::grid_stride_launch_limit(
+          cuco::detail::grid_size(num_keys, cg_size, 2, block_size), block_size);
+        detail::open_addressing_ns::insert_paired_if_n<cg_size, block_size>
+          <<<grid, block_size, 0, stream.get()>>>(first, num_keys, stencil, pred, container_ref);
+        return;
+      }
+    }
+#endif
+
     auto const blocks = cuco::detail::grid_stride_launch_limit(
       cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size),
       block_size);

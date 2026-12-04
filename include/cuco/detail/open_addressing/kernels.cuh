@@ -198,6 +198,35 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_if_n(
   }
 }
 
+template <int CGSize, int BlockSize, class InputIt, class StencilIt, class Predicate, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void insert_paired_if_n(InputIt first,
+                                                               cuco::detail::index_type n,
+                                                               StencilIt stencil,
+                                                               Predicate pred,
+                                                               Ref ref)
+{
+  auto const tile = cooperative_groups::tiled_partition<CGSize>(
+    cooperative_groups::this_thread_block());
+  constexpr auto tiles_per_block = BlockSize / CGSize;
+  auto const stride = cuco::detail::grid_stride() / CGSize * 2;
+  auto const block_start =
+    static_cast<cuco::detail::index_type>(blockIdx.x) * tiles_per_block * 2;
+  using value_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+
+  for (auto i = block_start + threadIdx.x / CGSize; i < n; i += stride) {
+    auto const j = i + tiles_per_block;
+    auto const first_selected = pred(*(stencil + i));
+    auto const second_selected = j < n && pred(*(stencil + j));
+    if (first_selected && second_selected) {
+      ref.insert_pair_without_erased(tile, value_type{*(first + i)}, value_type{*(first + j)});
+    } else if (first_selected) {
+      ref.insert_without_erased(tile, value_type{*(first + i)});
+    } else if (second_selected) {
+      ref.insert_without_erased(tile, value_type{*(first + j)});
+    }
+  }
+}
+
 /**
  * @brief Asynchronously erases keys in the range `[first, first + n)`.
  *

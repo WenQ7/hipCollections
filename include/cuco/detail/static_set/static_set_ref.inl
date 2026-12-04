@@ -36,6 +36,7 @@
 #include <cuco/operator.hpp>
 
 #include <cuda/atomic>
+#include <cuda/std/bit>
 #include <cuda/std/type_traits>
 #include <cuda/std/utility>
 
@@ -390,6 +391,7 @@ class operator_impl<op::insert_tag,
   using ref_type   = static_set_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>;
   using key_type   = typename base_type::key_type;
   using value_type = typename base_type::value_type;
+  using default_probe = cuco::double_hashing<4, cuco::default_hash_function<key_type>>;
 
   static constexpr auto cg_size     = base_type::cg_size;
   static constexpr auto bucket_size = base_type::bucket_size;
@@ -435,12 +437,94 @@ class operator_impl<op::insert_tag,
   }
 
   static constexpr bool erase_free_insert_enabled = true;
+  static constexpr bool bulk_pair_insert_enabled =
+    cg_size == 4 && bucket_size == 1 && cuda::std::is_integral_v<key_type> &&
+    (sizeof(value_type) == 4 || sizeof(value_type) == 8) &&
+    alignof(value_type) >= sizeof(value_type) &&
+    cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<key_type>> &&
+    cuda::std::is_same_v<ProbingScheme, default_probe>;
 
   template <typename Value, typename ParentCG>
   __device__ bool insert_without_erased(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
   {
     return static_cast<ref_type&>(*this).impl_.template insert<false>(group, value);
+  }
+
+  template <typename ParentCG>
+  __device__ void insert_pair_without_erased(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    value_type first,
+    value_type second) noexcept
+  {
+    static_assert(bulk_pair_insert_enabled);
+    if (first == second) {
+      insert_without_erased(group, first);
+      return;
+    }
+
+    auto const& ref = static_cast<ref_type const&>(*this);
+    auto const storage = ref.impl_.storage_ref();
+    auto const probing = ref.impl_.probing_scheme();
+    auto first_probe = probing.template make_iterator<bucket_size>(group, first, storage.extent());
+    auto second_probe =
+      probing.template make_iterator<bucket_size>(group, second, storage.extent());
+
+    using packed_type = cuda::std::conditional_t<
+      sizeof(value_type) == 4, cuda::std::uint32_t, cuda::std::uint64_t>;
+    auto const empty = cuda::std::bit_cast<packed_type>(ref.empty_key_sentinel());
+    auto const slot = [&](auto index) {
+      auto* const address = reinterpret_cast<packed_type*>(storage.data() + index);
+      return cuda::atomic_ref<packed_type, Scope>{*address};
+    };
+
+    auto first_slot = slot(*first_probe).load(cuda::memory_order_relaxed);
+    auto second_slot = slot(*second_probe).load(cuda::memory_order_relaxed);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    // Start both loads before either key enters the dependent probe loop.
+    asm volatile("" : "+v"(first_slot), "+v"(second_slot));
+#endif
+
+    auto const insert_from_probe = [&](value_type key, auto probe, packed_type observed) {
+      auto const start = *probe;
+      auto const desired = cuda::std::bit_cast<packed_type>(key);
+      auto const claim = [&](auto candidates) {
+        auto const owner = detail::__FFS(static_cast<lane_mask>(candidates)) - 1;
+        bool finished = false;
+        if (group.thread_rank() == static_cast<unsigned>(owner)) {
+          auto expected = empty;
+          // A competing insert can invalidate the snapshot. Check its value through the CAS.
+          finished = slot(*probe).compare_exchange_strong(
+                       expected, desired, cuda::memory_order_relaxed) || expected == desired;
+        }
+        return group.shfl(static_cast<unsigned>(finished), owner) != 0;
+      };
+
+      // Initial probes of keys that are already present only need the match vote.
+      if (group.any(observed == desired)) { return; }
+      auto const initial = group.ballot(observed == empty);
+      if (initial) {
+        if (claim(initial)) { return; }
+      } else {
+        ++probe;
+        if (*probe == start) { return; }
+      }
+
+      while (true) {
+        observed = slot(*probe).load(cuda::memory_order_relaxed);
+        auto const match = observed == desired;
+        auto const candidates = group.ballot(match || observed == empty);
+        if (candidates) {
+          if (group.any(match) || claim(candidates)) { return; }
+        } else {
+          ++probe;
+          if (*probe == start) { return; }
+        }
+      }
+    };
+
+    insert_from_probe(first, first_probe, first_slot);
+    insert_from_probe(second, second_probe, second_slot);
   }
 };
 
