@@ -39,6 +39,7 @@
 #include <cuda/std/cstddef>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace cuco::detail {
 
@@ -144,16 +145,16 @@ struct XXHash_32 {
       do {
         // pipeline 4*4byte computations
         auto const pipeline_offset = offset / 4;
-        v1 += load_chunk<std::uint32_t>(bytes, pipeline_offset + 0) * prime2;
+        v1 = multiply_add<Extent, prime2>(load_chunk<std::uint32_t>(bytes, pipeline_offset + 0), v1);
         v1 = rotl32(v1, 13);
         v1 *= prime1;
-        v2 += load_chunk<std::uint32_t>(bytes, pipeline_offset + 1) * prime2;
+        v2 = multiply_add<Extent, prime2>(load_chunk<std::uint32_t>(bytes, pipeline_offset + 1), v2);
         v2 = rotl32(v2, 13);
         v2 *= prime1;
-        v3 += load_chunk<std::uint32_t>(bytes, pipeline_offset + 2) * prime2;
+        v3 = multiply_add<Extent, prime2>(load_chunk<std::uint32_t>(bytes, pipeline_offset + 2), v3);
         v3 = rotl32(v3, 13);
         v3 *= prime1;
-        v4 += load_chunk<std::uint32_t>(bytes, pipeline_offset + 3) * prime2;
+        v4 = multiply_add<Extent, prime2>(load_chunk<std::uint32_t>(bytes, pipeline_offset + 3), v4);
         v4 = rotl32(v4, 13);
         v4 *= prime1;
         offset += 16;
@@ -191,11 +192,11 @@ struct XXHash_32 {
     }
 
     if (tail_size >= 2) {
-      h32 = rotl32(h32 + (two_bytes & 255u) * prime5, 11) * prime1;
-      h32 = rotl32(h32 + (two_bytes >> 8) * prime5, 11) * prime1;
+      h32 = rotl32(multiply_add<Extent, prime5>(two_bytes & 255u, h32), 11) * prime1;
+      h32 = rotl32(multiply_add<Extent, prime5>(two_bytes >> 8, h32), 11) * prime1;
     }
     if (tail_size & 1u) {
-      h32 = rotl32(h32 + last_byte * prime5, 11) * prime1;
+      h32 = rotl32(multiply_add<Extent, prime5>(last_byte, h32), 11) * prime1;
     }
 #else
     // remaining data can be processed in 4-byte chunks
@@ -240,6 +241,27 @@ struct XXHash_32 {
   }
 
  private:
+  template <typename Extent, std::uint32_t Factor>
+  static constexpr __host__ __device__ std::uint32_t multiply_add(std::uint32_t value,
+                                                                  std::uint32_t addend) noexcept
+  {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (!std::is_empty_v<Extent>) {
+      if (!__builtin_is_constant_evaluated()) {
+        // The low word of the native multiply-add implements arithmetic modulo 2^32.
+        std::uint64_t result;
+        auto const accumulator = static_cast<std::uint64_t>(addend);
+        asm("v_mad_u64_u32 %0, vcc, %1, %2, %3"
+            : "=v"(result)
+            : "v"(value), "s"(Factor), "v"(accumulator)
+            : "vcc");
+        return static_cast<std::uint32_t>(result);
+      }
+    }
+#endif
+    return value * Factor + addend;
+  }
+
   // avalanche helper
   constexpr __host__ __device__ std::uint32_t finalize(std::uint32_t h) const noexcept
   {
