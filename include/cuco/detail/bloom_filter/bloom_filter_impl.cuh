@@ -399,29 +399,48 @@ class bloom_filter_impl {
 #else
         false;
 #endif
-      auto const launch = [&](auto single_bit_tag) {
+      auto const launch = [&](auto single_bit_tag, auto striped_tag) {
         constexpr auto single_bit = decltype(single_bit_tag)::value;
+        constexpr auto striped    = decltype(striped_tag)::value;
         void const* kernel = reinterpret_cast<void const*>(
           bloom_filter_ns::add<block_size,
                                InputIt,
                                bloom_filter_impl,
                                group_size,
                                sample_existing,
-                               single_bit>);
+                               single_bit,
+                               striped>);
         auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
-        bloom_filter_ns::add<block_size, InputIt, bloom_filter_impl, group_size, sample_existing, single_bit>
+        bloom_filter_ns::add<block_size,
+                             InputIt,
+                             bloom_filter_impl,
+                             group_size,
+                             sample_existing,
+                             single_bit,
+                             striped>
           <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
       };
 #if defined(CUCO_GFX938_BLOOM_SAMPLE_ADD) && CUCO_GFX938_BLOOM_SAMPLE_ADD && \
   defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
       if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
         if (policy_.pattern_bits() == words_per_block) {
-          launch(cuda::std::true_type{});
+          using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+          if constexpr (thrust::is_contiguous_iterator<InputIt>::value &&
+                        cuda::std::is_integral_v<input_type> &&
+                        sizeof(input_type) <= sizeof(unsigned long long)) {
+            constexpr auto blocks_per_8_mib = (8u << 20) / (words_per_block * sizeof(word_type));
+            if (num_keys >= (1u << 22) &&
+                static_cast<cuda::std::size_t>(num_blocks_) >= blocks_per_8_mib) {
+              launch(cuda::std::true_type{}, cuda::std::true_type{});
+              return;
+            }
+          }
+          launch(cuda::std::true_type{}, cuda::std::false_type{});
           return;
         }
       }
 #endif
-      launch(cuda::std::false_type{});
+      launch(cuda::std::false_type{}, cuda::std::false_type{});
     }
   }
 
