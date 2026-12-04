@@ -67,11 +67,33 @@ namespace cub = hipcub;
 namespace cuco {
 namespace detail {
 
+template <class Ref, class = void>
+inline constexpr bool has_erase_free_insert = false;
+
+template <class Ref>
+inline constexpr bool has_erase_free_insert<
+  Ref, cuda::std::void_t<decltype(Ref::erase_free_insert_enabled)>> = true;
+
+template <class Ref, class = void>
+inline constexpr bool uses_paired_contains = false;
+
+template <class Ref>
+inline constexpr bool uses_paired_contains<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_contains_pair_enabled)>> =
+  Ref::bulk_contains_pair_enabled;
+
+template <class Ref, class = void>
+inline constexpr bool uses_paired_count = false;
+
+template <class Ref>
+inline constexpr bool uses_paired_count<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_count_pair_enabled)>> = Ref::bulk_count_pair_enabled;
+
 template <class Ref, class Launch>
 void dispatch_insert(Ref const& ref, Launch launch)
 {
 #if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
-  if constexpr (Ref::cg_size > 1 && requires { Ref::erase_free_insert_enabled; }) {
+  if constexpr (Ref::cg_size > 1 && has_erase_free_insert<Ref>) {
     if (cuco::detail::bitwise_compare(ref.empty_key_sentinel(), ref.erased_key_sentinel())) {
       launch(cuda::std::true_type{});
       return;
@@ -590,14 +612,12 @@ class open_addressing_impl {
     auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
 
 #if defined(CUCO_GFX938_PAIRED_CONTAINS) && CUCO_GFX938_PAIRED_CONTAINS
-    if constexpr (requires { Ref::bulk_contains_pair_enabled; }) {
-      if constexpr (Ref::bulk_contains_pair_enabled) {
-        auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
-        detail::open_addressing_ns::contains_paired_if_n<cg_size, block_size>
-          <<<blocks, block_size, 0, stream.get()>>>(
-            first, num_keys, stencil, pred, output_begin, container_ref);
-        return;
-      }
+    if constexpr (uses_paired_contains<Ref>) {
+      auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+      detail::open_addressing_ns::contains_paired_if_n<cg_size, block_size>
+        <<<blocks, block_size, 0, stream.get()>>>(
+          first, num_keys, stencil, pred, output_begin, container_ref);
+      return;
     }
 #endif
 
@@ -1287,14 +1307,12 @@ class open_addressing_impl {
     auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(blocks);
 
 #if defined(CUCO_GFX938_PAIRED_COUNT) && CUCO_GFX938_PAIRED_COUNT
-    if constexpr (requires { Ref::bulk_count_pair_enabled; }) {
-      if constexpr (Ref::bulk_count_pair_enabled) {
-        auto const groups = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
-        detail::open_addressing_ns::count_paired<IsOuter, cg_size, block_size>
-          <<<cuco::detail::bulk_grid_limit_gfx938(groups), block_size, 0, stream.get()>>>(
-            first, num_keys, counter.data(), container_ref);
-        return counter.load_to_host(stream);
-      }
+    if constexpr (uses_paired_count<Ref>) {
+      auto const groups = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+      detail::open_addressing_ns::count_paired<IsOuter, cg_size, block_size>
+        <<<cuco::detail::bulk_grid_limit_gfx938(groups), block_size, 0, stream.get()>>>(
+          first, num_keys, counter.data(), container_ref);
+      return counter.load_to_host(stream);
     }
 #endif
 

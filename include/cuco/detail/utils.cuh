@@ -188,11 +188,20 @@ struct slot_is_filled {
   template <typename S>
   __device__ bool operator()(S const& s)
   {
-    if constexpr (requires { cuda::std::get<0>(s); }) {
-      return not cuco::detail::bitwise_compare(cuda::std::get<0>(s), empty_key_sentinel_);
-    } else {
-      return not cuco::detail::bitwise_compare(thrust::get<0>(s), empty_key_sentinel_);
-    }
+    return not cuco::detail::bitwise_compare(slot_key(s, 0), empty_key_sentinel_);
+  }
+
+ private:
+  template <typename S>
+  __device__ static auto slot_key(S const& slot, int) -> decltype(cuda::std::get<0>(slot))
+  {
+    return cuda::std::get<0>(slot);
+  }
+
+  template <typename S>
+  __device__ static auto slot_key(S const& slot, long) -> decltype(thrust::get<0>(slot))
+  {
+    return thrust::get<0>(slot);
   }
 };
 
