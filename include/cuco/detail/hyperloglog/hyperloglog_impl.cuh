@@ -508,9 +508,41 @@ class hyperloglog_impl {
 
     fp_type sum = 0;
     int zeroes  = 0;
+    std::size_t i = 0;
 
-    // geometric mean computation + count registers with 0s
-    for (auto const reg : host_sketch) {
+    // There are 2^precision registers, each with weight at most one. While ranks are
+    // at most digits - precision, all sums are exact multiples of 2^-(digits - precision)
+    // and can be accumulated independently. Resume in register order at the first
+    // unchecked group so that larger ranks retain the original rounding behavior.
+    constexpr int digits = cuda::std::numeric_limits<fp_type>::digits;
+    constexpr std::size_t width = 8;
+    if (precision_ < digits) {
+      auto const limit = digits - static_cast<unsigned>(precision_);
+      fp_type partials[width]{};
+      int empty_counts[width]{};
+      for (; i + width <= num_regs; i += width) {
+        unsigned ranks[width];
+        bool exact = true;
+#pragma unroll
+        for (std::size_t j = 0; j < width; ++j) {
+          ranks[j] = static_cast<unsigned>(host_sketch[i + j]);
+          exact &= ranks[j] <= limit;
+        }
+        if (!exact) { break; }
+#pragma unroll
+        for (std::size_t j = 0; j < width; ++j) {
+          partials[j] += register_weight(ranks[j]);
+          empty_counts[j] += ranks[j] == 0;
+        }
+      }
+      for (std::size_t j = 0; j < width; ++j) {
+        sum += partials[j];
+        zeroes += empty_counts[j];
+      }
+    }
+
+    for (; i < num_regs; ++i) {
+      auto const reg = host_sketch[i];
       sum += register_weight(reg);
       zeroes += reg == 0;
     }
