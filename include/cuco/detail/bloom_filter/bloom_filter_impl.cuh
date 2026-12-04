@@ -767,8 +767,59 @@ class bloom_filter_impl {
                                OutputIt output_begin,
                                cuda::stream_ref stream) const noexcept
   {
-    auto const always_true = cuda::constant_iterator<bool>{true};
+#if defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+    if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
+      constexpr auto blocks_per_l2 = (8u << 20) / (words_per_block * sizeof(word_type));
+      auto const n = cuco::detail::distance(first, last);
+      auto const blocks = static_cast<cuda::std::size_t>(num_blocks_);
+      // Two independent hashes per tile overlap reads once the batch is large
+      // and the filter occupies this range of working-set sizes.
+      if (n >= (1u << 20) && blocks >= 7 * blocks_per_l2 && blocks <= 16 * blocks_per_l2 &&
+          policy_.pattern_bits() == words_per_block) {
+        constexpr auto threads = cuco::detail::default_block_size();
+        auto const grid = cuco::detail::grid_size(n, 1, cuco::detail::default_stride(), threads);
+        if (grid <= UINT32_MAX / threads) {
+          bloom_filter_ns::contains_interleaved_pairs<threads>
+            <<<grid, threads, 0, stream.get()>>>(first, n, output_begin, *this);
+          return;
+        }
+      }
+    }
+#endif
+    auto const always_true = thrust::constant_iterator<bool>{true};
     this->contains_if_async(first, last, always_true, cuda::std::identity{}, output_begin, stream);
+  }
+
+  template <class CG, class InputIt>
+  [[nodiscard]] __device__ unsigned contains_interleaved_pair(
+    CG tile, InputIt first, cuco::detail::index_type i, cuco::detail::index_type n) const
+  {
+    auto const lane = tile.thread_rank();
+    auto const second = i + 1 < n;
+    auto const key_index = second ? i + lane : i;
+    auto const hash = policy_.hash(*(first + key_index));
+    auto const block = static_cast<std::uint32_t>(policy_.block_index(hash, num_blocks_));
+    auto const hash0 = tile.shfl(hash, 0);
+    auto const hash1 = tile.shfl(hash, 1);
+    auto const block0 = tile.shfl(block, 0);
+    auto const block1 = tile.shfl(block, 1);
+
+    // The lanes read adjacent words, and each 32-bit word has one selected bit.
+    auto const check = [&](auto h, std::uint32_t index) {
+      auto const* data = words_ + static_cast<std::size_t>(index) * words_per_block + lane;
+      unsigned present = 1;
+#pragma unroll
+      for (unsigned i = 0; i < 4; ++i) {
+        auto const bit = static_cast<unsigned>(h >> (5 * (2 * i + lane))) & 31u;
+        present &= data[2 * i] >> bit;
+      }
+      return present;
+    };
+    auto const first_matches = check(hash0, block0);
+    auto const second_matches = check(hash1, block1);
+    auto const matches = first_matches | (second_matches << 1);
+    return matches & tile.shfl_xor(matches, 1);
   }
 
   template <class InputIt, class StencilIt, class Predicate, class OutputIt>
