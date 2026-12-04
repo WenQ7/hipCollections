@@ -446,6 +446,8 @@ class open_addressing_ref_impl {
   /**
    * @brief Inserts an element.
    *
+   * @tparam SupportsErase Whether the table can contain erased slots
+   * @tparam UsePackedFastPath Whether the erase-free bulk launch opts into packed probing
    * @tparam Value Input type which is convertible to 'value_type'
    * @tparam ParentCG Type of parent Cooperative Group
    *
@@ -454,12 +456,38 @@ class open_addressing_ref_impl {
    *
    * @return True if the given element is successfully inserted
    */
-  template <bool SupportsErase, typename Value, typename ParentCG>
+  template <bool SupportsErase, bool UsePackedFastPath = false, typename Value, typename ParentCG>
   __device__ bool insert(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
                          Value value) noexcept
   {
     auto const val = this->heterogeneous_value(value);
     auto const key = this->extract_key(val);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    using default_hasher = cuco::default_hash_function<key_type>;
+    if constexpr (UsePackedFastPath && !SupportsErase && has_payload && !allows_duplicates &&
+                  bucket_size == 1 &&
+                  cg_size == 4 && sizeof(value_type) == 8 &&
+                  cuda::std::is_same_v<decltype(key), key_type const> &&
+                  cuda::std::is_integral_v<key_type> &&
+                  cuda::std::is_same_v<key_equal, cuda::std::equal_to<key_type>> &&
+                  (cuda::std::is_same_v<probing_scheme_type, cuco::linear_probing<4, default_hasher>> ||
+                   cuda::std::is_same_v<probing_scheme_type, cuco::double_hashing<4, default_hasher>>)) {
+      auto const extent = storage_ref_.extent();
+      if constexpr (sizeof(size_type) > sizeof(cuda::std::uint32_t)) {
+        auto const capacity = static_cast<size_type>(extent);
+        if (capacity <= 0xffff'ffffu) {
+          // The default hash returns 32 bits. With this capacity, both probe indices and
+          // steps fit in 32 bits and follow the same sequence as the wider iterator.
+          auto const narrow =
+            cuco::extent<cuda::std::uint32_t>{static_cast<cuda::std::uint32_t>(capacity)};
+          auto probe = probing_scheme_.template make_iterator<bucket_size>(group, key, narrow);
+          return this->insert_packed_without_erase(group, probe, key, val);
+        }
+      }
+      auto probe = probing_scheme_.template make_iterator<bucket_size>(group, key, extent);
+      return this->insert_packed_without_erase(group, probe, key, val);
+    }
+#endif
     auto probing_iter =
       probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
     auto const init_idx = *probing_iter;
@@ -2058,6 +2086,40 @@ class open_addressing_ref_impl {
                : insert_result::CONTINUE;
     }
   }
+
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  template <class Group, class ProbeIterator>
+  [[nodiscard]] __device__ bool insert_packed_without_erase(
+    Group group, ProbeIterator probe, key_type key, value_type const& value) noexcept
+  {
+    auto const first = *probe;
+    auto const sentinel = this->empty_slot_sentinel();
+    auto const empty_key = this->empty_key_sentinel();
+    auto const rank = group.thread_rank();
+    while (true) {
+      auto const bucket = storage_ref_[*probe];
+      auto const stored = this->extract_key(bucket[0]);
+      auto const empty  = stored == empty_key;
+      auto const match  = stored == key && !empty;
+      auto const candidates = group.ballot(empty || match);
+      if (candidates == 0) {
+        ++probe;
+        if (*probe == first) { return false; }
+        continue;
+      }
+      if (group.any(match)) { return false; }
+
+      auto const lane = detail::__FFS(static_cast<lane_mask>(candidates)) - 1;
+      auto status = insert_result::CONTINUE;
+      if (rank == static_cast<unsigned>(lane)) {
+        status = this->packed_cas(this->get_slot_ptr(*probe, 0), sentinel, value);
+      }
+      auto const observed = static_cast<insert_result>(group.shfl(to_underlying_t(status), lane));
+      if (observed == insert_result::SUCCESS) { return true; }
+      if (observed == insert_result::DUPLICATE) { return false; }
+    }
+  }
+#endif
 
   /**
    * @brief Inserts the specified element with two back-to-back CAS operations.
