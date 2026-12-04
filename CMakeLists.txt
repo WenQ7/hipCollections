@@ -161,6 +161,7 @@ if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
                                             CUCO_GFX938_BLOOM_COVERAGE=1
                                             CUCO_GFX938_BLOOM_QUERY_GEOMETRY=1
                                             CUCO_GFX938_BLOOM_SAMPLE_ADD=1
+                                            CUCO_GFX938_ROARING_DIRECTORY=1
                                             CUCO_GFX938_MULTIMAP_INSERT=1
                                             CUCO_GFX938_MULTIMAP_RETRIEVE=1
                                             CUCO_GFX938_MULTISET_RETRIEVE=1)

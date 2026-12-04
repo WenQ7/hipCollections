@@ -225,6 +225,8 @@ template <>
 struct roaring_bitmap_metadata<cuda::std::uint64_t> {
   /// Number of buckets in the 64-bit bitmap
   cuda::std::size_t num_buckets = 0;
+  /// Total number of containers across all buckets
+  cuda::std::uint64_t num_containers = 0;
   /// Total size of the bitmap in bytes
   cuda::std::size_t size_bytes = 0;
   /// Number of keys/elements in the bitmap
@@ -341,6 +343,7 @@ struct roaring_bitmap_metadata<cuda::std::uint64_t> {
     roaring_bitmap_metadata<cuda::std::uint32_t> const& bucket) noexcept
   {
     auto const range = container_key_range{bucket.first_container_key, bucket.last_container_key};
+    num_containers += bucket.num_containers;
     if (index == 0) {
       first_bucket_key        = key;
       first_bucket_containers = range;
