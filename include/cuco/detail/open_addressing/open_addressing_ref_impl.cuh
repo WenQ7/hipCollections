@@ -42,6 +42,7 @@
 #include <cuco/probing_scheme.cuh>
 
 #include <cuda/atomic>
+#include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/functional>
 #include <cuda/std/iterator>
@@ -911,6 +912,31 @@ class open_addressing_ref_impl {
   {
     auto it = probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
     return contains_loaded(group, key, it, storage_ref_[*it]);
+  }
+
+  template <typename ProbeKey>
+  [[nodiscard]] __device__ bool contains_vector_window(ProbeKey key) const noexcept
+  {
+    static_assert(cg_size == 4 && bucket_size == 1 && !has_payload);
+    auto probe = probing_scheme_.template make_iterator<cg_size>(key, storage_ref_.extent());
+    auto const first = *probe;
+    using window_type = cuda::std::array<value_type, cg_size>;
+    do {
+      window_type window;
+      auto const* slots = this->get_slot_ptr(*probe, 0);
+      __builtin_memcpy(&window, __builtin_assume_aligned(slots, sizeof(window_type)), sizeof(window));
+      bool found = false;
+      bool empty = false;
+#pragma unroll
+      for (auto const& slot : window) {
+        auto const state = predicate_.template operator()<is_insert::NO>(key, slot);
+        found |= state == detail::equal_result::EQUAL;
+        empty |= state == detail::equal_result::EMPTY;
+      }
+      if (found || empty) { return found; }
+      ++probe;
+    } while (*probe != first);
+    return false;
   }
 
   template <typename ProbeKey, typename ParentCG>

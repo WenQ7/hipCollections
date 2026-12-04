@@ -348,6 +348,26 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
   }
 }
 
+template <int BlockSize,
+          class InputIt,
+          class StencilIt,
+          class Predicate,
+          class OutputIt,
+          class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void contains_vector_window_if_n(InputIt first,
+                                                                        cuco::detail::index_type n,
+                                                                        StencilIt stencil,
+                                                                        Predicate pred,
+                                                                        OutputIt result,
+                                                                        Ref ref)
+{
+  auto const stride = cuco::detail::grid_stride();
+  using Key = typename cuda::std::iterator_traits<InputIt>::value_type;
+  for (auto i = cuco::detail::global_thread_id(); i < n; i += stride) {
+    *(result + i) = pred(*(stencil + i)) ? ref.contains_vector_window(Key{*(first + i)}) : false;
+  }
+}
+
 template <int CGSize,
           int BlockSize,
           class InputIt,
