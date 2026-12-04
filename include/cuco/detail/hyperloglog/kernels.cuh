@@ -76,16 +76,29 @@ class packed_local_sketch {
     }
   }
 
-  __device__ void add(typename RefType::value_type const& item)
+  __device__ void add_shared(typename RefType::value_type const& item)
   {
     auto const [index, rank] = ref_.register_for(item);
     auto const shift = (index % registers_per_word) * bits_per_rank;
     auto const value = static_cast<std::uint32_t>(rank);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    using lds_word = std::uint32_t __attribute__((address_space(3)));
+    auto* const word = (lds_word*)words_ + index / registers_per_word;
+    auto old = __hip_atomic_load(word, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
     cuda::atomic_ref<std::uint32_t, cuda::thread_scope_block> word{words_[index / registers_per_word]};
     auto old = word.load(cuda::memory_order_relaxed);
+#endif
     while (((old >> shift) & rank_mask) < value) {
       auto const updated = (old & ~(rank_mask << shift)) | (value << shift);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+      if (__hip_atomic_compare_exchange_weak(
+            word, &old, updated, __ATOMIC_RELAXED, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP)) {
+        return;
+      }
+#else
       if (word.compare_exchange_weak(old, updated, cuda::memory_order_relaxed)) { return; }
+#endif
     }
   }
 
@@ -149,7 +162,7 @@ CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem_vectorized(typename Ref
     vec = *reinterpret_cast<vector_type*>(
       __builtin_assume_aligned(first + idx * VectorSize, sizeof(vector_type)));
     for (auto const& i : vec) {
-      local_ref.add(i);
+      local_ref.add_shared(i);
     }
     idx += loop_stride;
   }
@@ -158,14 +171,14 @@ CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem_vectorized(typename Ref
   cooperative_groups::invoke_one(grid, [&]() {
     auto const remainder = n % VectorSize;
     for (int i = 0; i < remainder; ++i) {
-      local_ref.add(*(first + n - i - 1));
+      local_ref.add_shared(*(first + n - i - 1));
     }
   });
 #else
   if (grid.thread_rank() == 0) {
     auto const remainder = n % VectorSize;
     for (int i = 0; i < remainder; ++i) {
-      local_ref.add(*(first + n - i - 1));
+      local_ref.add_shared(*(first + n - i - 1));
     }
   }
 #endif
@@ -192,7 +205,7 @@ CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem(InputIt first, cuco::de
   block.sync();
 
   while (idx < n) {
-    local_ref.add(*(first + idx));
+    local_ref.add_shared(*(first + idx));
     idx += loop_stride;
   }
   block.sync();

@@ -176,6 +176,22 @@ class hyperloglog_impl {
     this->update_max<CheckRegister>(index, rank);
   }
 
+  __device__ void add_shared(T const& item) noexcept
+  {
+    static_assert(Scope == cuda::thread_scope_block);
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    auto const [index, rank] = register_for(item);
+    using lds_register = register_type __attribute__((address_space(3)));
+    // The block-local sketch is in LDS. Preserve its address space through the
+    // atomic operation so the compiler can issue a native LDS instruction.
+    auto* const registers = (lds_register*)sketch_.data();
+    (void)__hip_atomic_fetch_max(
+      registers + index, rank, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WORKGROUP);
+#else
+    this->add(item);
+#endif
+  }
+
   /**
    * @brief Asynchronously adds to be counted items to the estimator.
    *
