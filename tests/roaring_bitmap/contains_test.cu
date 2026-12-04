@@ -22,6 +22,8 @@
 #include <cuda/std/type_traits>
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 #include <thrust/logical.h>
 #include <thrust/universal_vector.h>
 
@@ -37,6 +39,32 @@
 #include <vector>
 
 namespace {
+template <class Key>
+void check_repeated_queries(cuco::experimental::roaring_bitmap<Key> const& bitmap,
+                            std::vector<Key> const& queries,
+                            std::vector<bool> const& expected,
+                            cuda::std::int64_t count)
+{
+  constexpr auto guard = cuda::std::uint8_t{73};
+  thrust::device_vector<Key> inputs(queries.begin(), queries.end());
+  auto const* data = inputs.data().get();
+  auto const period = static_cast<cuda::std::int64_t>(queries.size());
+  auto const first = thrust::make_transform_iterator(
+    thrust::make_counting_iterator(cuda::std::int64_t{0}),
+    [data, period] __device__(cuda::std::int64_t i) { return data[i % period]; });
+
+  thrust::device_vector<cuda::std::uint8_t> result(count + 2, guard);
+  bitmap.contains(first, first + count, result.begin() + 1);
+  thrust::host_vector<cuda::std::uint8_t> actual = result;
+  CHECK(actual.front() == guard);
+  CHECK(actual.back() == guard);
+  std::size_t mismatches = 0;
+  for (cuda::std::int64_t i = 0; i < count; ++i) {
+    mismatches += actual[i + 1] != expected[i % period];
+  }
+  CHECK(mismatches == 0);
+}
+
 template <typename KeyType>
 bool check(std::string const& bitmap_file_path)
 {
@@ -264,6 +292,9 @@ TEST_CASE("Roaring run containers preserve inclusive edges across search sizes",
     bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
     thrust::host_vector<bool> actual = result;
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+    if (count == 3) {
+      check_repeated_queries(bitmap, queries, expected, (1 << 21) + 17);
+    }
   }
 }
 
@@ -320,6 +351,9 @@ TEST_CASE("Roaring64 lookup supports shifted contiguous buckets and gaps", "[roa
     bitmap.contains(keys_device.begin(), keys_device.end(), result.begin());
     thrust::host_vector<bool> actual = result;
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+    if (step == 3) {
+      check_repeated_queries(bitmap, queries, expected, (1 << 20) + 1);
+    }
   }
 }
 
