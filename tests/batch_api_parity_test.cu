@@ -48,6 +48,12 @@ struct same_bucket {
   __host__ __device__ std::uint32_t operator()(int) const { return 0; }
 };
 
+struct bloom_predicate_result {
+  bool value;
+  __host__ __device__ operator bool() const { return value; }
+  friend __host__ __device__ bool operator&&(bloom_predicate_result, bool) { return true; }
+};
+
 template <class T>
 struct counting_allocator : cuco::cuda_allocator<T> {
   std::size_t* allocations;
@@ -129,6 +135,15 @@ TEST_CASE("Bloom bulk lookups preserve odd batches and nondefault patterns")
       CHECK(observed.back() == 1);
       CHECK(observed[3] == 1);
       CHECK(observed[count / 2] == 1);
+      filter.contains_if(
+        first,
+        first + count,
+        first,
+        [] __device__(key_type index) { return bloom_predicate_result{index != 0}; },
+        output.begin());
+      observed = output;
+      expected.front() = 0;
+      CHECK(observed == expected);
     }
   }
 }

@@ -184,7 +184,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_single_bits_if(
 {
   auto const stride = cuco::detail::grid_stride();
   for (auto i = cuco::detail::global_thread_id(); i < n; i += stride) {
-    *(output + i) = pred(*(stencil + i)) && ref.contains_single_bits(*(first + i));
+    *(output + i) = pred(*(stencil + i)) ? ref.contains_single_bits(*(first + i)) : false;
   }
 }
 
