@@ -40,6 +40,9 @@
 #include <cuda/std/iterator>
 
 #include <hip/hip_cooperative_groups.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/permutation_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
 
 #include <cstdint>
 
@@ -52,7 +55,8 @@ template <int32_t BlockSize,
           class Ref,
           int32_t GroupSize = 0,
           bool SampleExisting = false,
-          bool SingleBit = false>
+          bool SingleBit = false,
+          bool Striped = false>
 CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
                                                   cuco::detail::index_type n,
                                                   Ref ref)
@@ -60,7 +64,9 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
   namespace cg = cooperative_groups;
 
   constexpr auto tile_size = [] {
-    if constexpr (GroupSize != 0) {
+    if constexpr (Striped) {
+      return 8;
+    } else if constexpr (GroupSize != 0) {
       return GroupSize;
     } else {
 #if defined(__gfx938__)
@@ -72,16 +78,52 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
       return static_cast<int32_t>(HIPCO_DEVICE_WAVEFRONT_SIZE);
     }
   }();
-  auto const tile_idx       = cuco::detail::global_thread_id() / tile_size;
+  auto const thread         = cuco::detail::global_thread_id();
+  auto const tile_idx       = thread / tile_size;
   auto const n_tiles        = gridDim.x * BlockSize / tile_size;
   auto const items_per_tile = cuco::detail::int_div_ceil(n, n_tiles);
+  auto const tile_start     = tile_idx * items_per_tile;
 
-  auto const tile_start = tile_idx * items_per_tile;
+  if constexpr (Striped) {
+    using index_type = cuco::detail::index_type;
+    constexpr auto width = HIPCO_DEVICE_WAVEFRONT_SIZE;
+    constexpr auto tiles_per_wave = width / tile_size;
+    auto const wave_tile  = tile_idx % tiles_per_wave;
+    auto const wave_start = (tile_idx - wave_tile) * items_per_tile;
+    auto const wave_span  = items_per_tile * tiles_per_wave;
+    auto const remaining  = n - wave_start;
+    auto const wave_items = remaining < wave_span ? remaining : wave_span;
+    auto const lane       = thread % width;
+
+    // Sample nearby keys before changing their assignment to tiles. Clustered duplicates
+    // can otherwise make many lanes issue atomics to the same filter words at once.
+    auto const has_diverse_keys = [&](index_type start) {
+      auto const key = static_cast<unsigned long long>(*(first + start + lane));
+      auto const neighbor = __shfl_xor(key, 1, width);
+      auto const other_tile = __shfl_xor(key, tile_size, width);
+      return __popcll(__ballot(key == neighbor || key == other_tile)) <= width / 8;
+    };
+    if (wave_items >= width && has_diverse_keys(wave_start) &&
+        has_diverse_keys(wave_start + (wave_items - width) / 2)) {
+      // Keep the wave's key range and give neighboring tiles adjacent keys within it.
+      auto const start = wave_tile * tile_size;
+      auto const tail  = wave_items % width - start;
+      auto const extra = tail <= 0 ? 0 : (tail >= tile_size ? tile_size : tail);
+      auto const items = wave_items / width * tile_size + extra;
+      auto const input_index = [=] __device__(index_type i) {
+        return wave_start + start + (i / tile_size) * width + i % tile_size;
+      };
+      auto const indices =
+        thrust::make_transform_iterator(thrust::counting_iterator<index_type>{0}, input_index);
+      auto const input = thrust::make_permutation_iterator(first, indices);
+      auto const tile  = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
+      ref.template add<SampleExisting, SingleBit>(tile, input, input + items);
+      return;
+    }
+  }
   if (tile_start >= n) { return; }
   auto const tile_stop = (tile_start + items_per_tile < n) ? tile_start + items_per_tile : n;
-
   auto const tile = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
-
   if constexpr (SampleExisting || SingleBit) {
     ref.template add<SampleExisting, SingleBit>(tile, first + tile_start, first + tile_stop);
   } else {
