@@ -389,6 +389,34 @@ TEST_CASE("HyperLogLog bulk add converts elements before hashing")
   CHECK(read_sketch(converted) == read_sketch(reference));
 }
 
+TEST_CASE("HyperLogLog block-local sketches match direct register updates")
+{
+  using key_type = std::int32_t;
+  using hash = cuco::xxhash_64<key_type>;
+  using estimator = cuco::hyperloglog<key_type, cuda::thread_scope_device, hash>;
+  auto const first = thrust::make_counting_iterator(key_type{-8207});
+  for (auto const kb : {8, 128}) {
+    CAPTURE(kb);
+    auto const last = first + (kb == 8 ? (1 << 18) + 3 : (1 << 22) + 17);
+    auto const sketch_size = cuco::sketch_size_kb{static_cast<double>(kb)};
+    estimator bulk{sketch_size, hash{239}};
+    estimator direct{sketch_size, hash{239}};
+    bulk.add(first, last);
+
+    auto ref = direct.ref();
+    thrust::for_each(thrust::device, first, last, [ref] __device__(key_type key) mutable {
+      ref.add(key);
+    });
+
+    auto const compare_sketches = [](auto const& left, auto const& right) {
+      auto const begin = thrust::device_pointer_cast(left.data());
+      auto const expected = thrust::device_pointer_cast(right.data());
+      return thrust::equal(begin, begin + left.size(), expected);
+    };
+    CHECK(compare_sketches(bulk.sketch(), direct.sketch()));
+  }
+}
+
 TEST_CASE("GPU Roaring factories build sparse and dense containers and handle empty input")
 {
   using key_type = std::uint32_t;
