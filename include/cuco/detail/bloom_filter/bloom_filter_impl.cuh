@@ -440,7 +440,11 @@ class bloom_filter_impl {
     }
   }
 
-  template <bool SampleExisting = false, bool SingleBit = false, class CG, class InputIt>
+  template <bool SampleExisting = false,
+            bool SingleBit = false,
+            bool PairBatches = false,
+            class CG,
+            class InputIt>
   __device__ void add(CG group, InputIt first, InputIt last)
   {
     namespace cg = cooperative_groups;
@@ -481,15 +485,15 @@ class bloom_filter_impl {
             __popcll(__ballot((word.load(cuda::memory_order_relaxed) & mask) == mask));
           auto const active = __popcll(__ballot(true));
           if (present * 4 >= active * 3) {
-            add_group<true, SingleBit>(group, first, num_keys);
+            add_group<true, SingleBit, PairBatches>(group, first, num_keys);
           } else {
-            add_group<false, SingleBit>(group, first, num_keys);
+            add_group<false, SingleBit, PairBatches>(group, first, num_keys);
           }
           return;
         }
       }
 #endif
-      add_group<true, SingleBit>(group, first, num_keys);
+      add_group<true, SingleBit, PairBatches>(group, first, num_keys);
     } else {  // subdivide given CG into multiple optimal CGs
       typename policy_type::hash_result_type hash_value;
       size_type block_index;
@@ -523,16 +527,41 @@ class bloom_filter_impl {
     }
   }
 
-  template <bool CheckExisting, bool SingleBit, class CG, class InputIt, class Size>
+  template <bool CheckExisting, bool SingleBit, bool PairBatches, class CG, class InputIt, class Size>
   __device__ void add_group(CG group, InputIt first, Size num_keys)
   {
     constexpr auto num_threads = tile_size_v<CG>;
     typename policy_type::hash_result_type hash_value{};
     size_type block_index{};
 
-    auto const rank        = group.thread_rank();
+    auto const rank = group.thread_rank();
+    size_type i = 0;
+    if constexpr (PairBatches) {
+      static_assert(SingleBit && num_threads == 8);
+      using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+      auto const paired_end = num_keys - num_keys % (2 * num_threads);
+      auto const apply_batch = [&](auto hash, auto block) {
+        for (unsigned j = 0; j < num_threads; ++j) {
+          this->add_impl<CheckExisting, SingleBit>(
+            group, group.shfl(hash, j), group.shfl(block, j));
+        }
+      };
+
+      // Prepare two complete batches before issuing their updates in input order.
+      for (; i < paired_end; i += 2 * num_threads) {
+        input_type const first_key{*(first + i + rank)};
+        input_type const second_key{*(first + i + rank + num_threads)};
+        auto const first_hash   = policy_.hash(first_key);
+        auto const second_hash  = policy_.hash(second_key);
+        auto const first_block  = policy_.block_index(first_hash, num_blocks_);
+        auto const second_block = policy_.block_index(second_hash, num_blocks_);
+        apply_batch(first_hash, first_block);
+        apply_batch(second_hash, second_block);
+      }
+    }
+
     auto const group_iters = cuco::detail::int_div_ceil(num_keys, num_threads);
-    for (size_type i = 0; (i / num_threads) < group_iters; i += num_threads) {
+    for (; (i / num_threads) < group_iters; i += num_threads) {
       if (i + rank < num_keys) {
         typename cuda::std::iterator_traits<InputIt>::value_type const& key{*(first + i + rank)};
         hash_value  = policy_.hash(key);
@@ -621,9 +650,10 @@ class bloom_filter_impl {
 #else
         false;
 #endif
-      auto const launch = [&](auto single_bit_tag, auto striped_tag) {
+      auto const launch = [&](auto single_bit_tag, auto striped_tag, auto pair_batches_tag) {
         constexpr auto single_bit = decltype(single_bit_tag)::value;
         constexpr auto striped    = decltype(striped_tag)::value;
+        constexpr auto pair_batches = decltype(pair_batches_tag)::value;
         void const* kernel = reinterpret_cast<void const*>(
           bloom_filter_ns::add<block_size,
                                InputIt,
@@ -631,7 +661,8 @@ class bloom_filter_impl {
                                group_size,
                                sample_existing,
                                single_bit,
-                               striped>);
+                               striped,
+                               pair_batches>);
         auto const grid_size = cuco::detail::max_occupancy_grid_size(block_size, kernel);
         bloom_filter_ns::add<block_size,
                              InputIt,
@@ -639,7 +670,8 @@ class bloom_filter_impl {
                              group_size,
                              sample_existing,
                              single_bit,
-                             striped>
+                             striped,
+                             pair_batches>
           <<<grid_size, block_size, 0, stream.get()>>>(first, num_keys, *this);
       };
 #if defined(CUCO_GFX938_BLOOM_SAMPLE_ADD) && CUCO_GFX938_BLOOM_SAMPLE_ADD && \
@@ -651,18 +683,23 @@ class bloom_filter_impl {
                         cuda::std::is_integral_v<input_type> &&
                         sizeof(input_type) <= sizeof(unsigned long long)) {
             constexpr auto blocks_per_8_mib = (8u << 20) / (words_per_block * sizeof(word_type));
-            if (num_keys >= (1u << 22) &&
-                static_cast<cuda::std::size_t>(num_blocks_) >= blocks_per_8_mib) {
-              launch(cuda::std::true_type{}, cuda::std::true_type{});
+            auto const blocks = static_cast<cuda::std::size_t>(num_blocks_);
+            if (num_keys >= (1u << 22) && blocks >= blocks_per_8_mib) {
+              // Keep the original schedule for bitmaps close to the L2 capacity.
+              if (blocks >= 2 * blocks_per_8_mib) {
+                launch(cuda::std::true_type{}, cuda::std::true_type{}, cuda::std::true_type{});
+              } else {
+                launch(cuda::std::true_type{}, cuda::std::true_type{}, cuda::std::false_type{});
+              }
               return;
             }
           }
-          launch(cuda::std::true_type{}, cuda::std::false_type{});
+          launch(cuda::std::true_type{}, cuda::std::false_type{}, cuda::std::false_type{});
           return;
         }
       }
 #endif
-      launch(cuda::std::false_type{}, cuda::std::false_type{});
+      launch(cuda::std::false_type{}, cuda::std::false_type{}, cuda::std::false_type{});
     }
   }
 

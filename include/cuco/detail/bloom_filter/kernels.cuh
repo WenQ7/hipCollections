@@ -58,7 +58,8 @@ template <int32_t BlockSize,
           int32_t GroupSize = 0,
           bool SampleExisting = false,
           bool SingleBit = false,
-          bool Striped = false>
+          bool Striped = false,
+          bool PairBatches = false>
 CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
                                                   cuco::detail::index_type n,
                                                   Ref ref)
@@ -119,7 +120,7 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
         thrust::make_transform_iterator(thrust::counting_iterator<index_type>{0}, input_index);
       auto const input = thrust::make_permutation_iterator(first, indices);
       auto const tile  = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
-      ref.template add<SampleExisting, SingleBit>(tile, input, input + items);
+      ref.template add<SampleExisting, SingleBit, PairBatches>(tile, input, input + items);
       return;
     }
   }
@@ -127,7 +128,8 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
   auto const tile_stop = (tile_start + items_per_tile < n) ? tile_start + items_per_tile : n;
   auto const tile = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
   if constexpr (SampleExisting || SingleBit) {
-    ref.template add<SampleExisting, SingleBit>(tile, first + tile_start, first + tile_stop);
+    ref.template add<SampleExisting, SingleBit, PairBatches>(
+      tile, first + tile_start, first + tile_stop);
   } else {
     ref.add(tile, first + tile_start, first + tile_stop);
   }
