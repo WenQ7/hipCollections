@@ -36,11 +36,13 @@
 #include <cuco/detail/utility/cuda.cuh>
 
 #include <cuda/std/iterator>
+#include <cuda/std/type_traits>
 
 #include <hip/hip_cooperative_groups.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/permutation_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/type_traits/is_contiguous_iterator.h>
 
 #include <cstdint>
 
@@ -213,6 +215,24 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
   for (auto i = cuco::detail::global_thread_id() & ~cuco::detail::index_type{1}; i < n;
        i += stride) {
     auto const matches = ref.contains_interleaved_pair(tile, first, i, n);
+    if constexpr (thrust::is_contiguous_iterator<OutputIt>::value) {
+      using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
+      if constexpr (cuda::std::is_same_v<value_type, bool> ||
+                    cuda::std::is_same_v<value_type, std::uint8_t>) {
+        if (tile.thread_rank() == 0) {
+          auto* const out = thrust::unwrap_contiguous_iterator(output) + i;
+          if (i + 1 < n) {
+            // Store both contiguous results with the representation of the output type.
+            value_type const pair[]{static_cast<value_type>(matches & 1u),
+                                    static_cast<value_type>((matches >> 1) & 1u)};
+            __builtin_memcpy(out, pair, sizeof(pair));
+          } else {
+            *out = static_cast<value_type>(matches & 1u);
+          }
+        }
+        continue;
+      }
+    }
     if (tile.thread_rank() == 0) {
       *(output + i) = static_cast<bool>(matches & 1);
       if (i + 1 < n) { *(output + i + 1) = static_cast<bool>(matches & 2); }
