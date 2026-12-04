@@ -45,6 +45,19 @@ constexpr __host__ __device__ cuda::std::uint32_t rotl32(cuda::std::uint32_t x,
 constexpr __host__ __device__ cuda::std::uint64_t rotl64(cuda::std::uint64_t x,
                                                          cuda::std::int8_t r) noexcept
 {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  if (!__builtin_is_constant_evaluated()) {
+    // Each alignbit extracts one half of the 64-bit right rotation.
+    auto const right = (0u - static_cast<unsigned>(r)) & 63u;
+    auto const shift = right & 31u;
+    auto const lo    = static_cast<std::uint32_t>(x);
+    auto const hi    = static_cast<std::uint32_t>(x >> 32);
+    auto const low   = (right & 32u) ? hi : lo;
+    auto const high  = (right & 32u) ? lo : hi;
+    return (std::uint64_t{__builtin_amdgcn_alignbit(low, high, shift)} << 32) |
+           __builtin_amdgcn_alignbit(high, low, shift);
+  }
+#endif
   return (x << r) | (x >> (64 - r));
 }
 
