@@ -491,7 +491,7 @@ class operator_impl<
     if (ref_.erased_key_sentinel() != ref_.empty_key_sentinel()) {
       return ref_.impl_.template insert<true>(group, value);
     } else {
-      return insert_without_erased(group, value);
+      return ref_.impl_.template insert<false>(group, value);
     }
   }
 
@@ -501,7 +501,7 @@ class operator_impl<
   __device__ bool insert_without_erased(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
   {
-    return static_cast<ref_type&>(*this).impl_.template insert<false>(group, value);
+    return static_cast<ref_type&>(*this).impl_.template insert<false, true>(group, value);
   }
 };
 
