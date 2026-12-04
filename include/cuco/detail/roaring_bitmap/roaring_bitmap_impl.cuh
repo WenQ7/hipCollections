@@ -78,10 +78,11 @@ __device__ cuda::std::uint32_t lower_bound_index(cuda::std::uint32_t count, IsLe
 
 inline constexpr auto roaring_directory_entries = 256;
 inline constexpr auto roaring_directory_threads = 256;
+inline constexpr auto roaring_wide_query_stripes = 8;
 
 enum class roaring_directory_mode { sorted, direct, two_ranges };
 
-template <roaring_directory_mode Mode, class Impl, class InputIt, class OutputIt>
+template <roaring_directory_mode Mode, bool WideStripes, class Impl, class InputIt, class OutputIt>
 CUCO_KERNEL __launch_bounds__(roaring_directory_threads) void roaring_directory_contains(
   Impl impl, InputIt first, cuda::std::int64_t count, OutputIt output)
 {
@@ -116,16 +117,34 @@ CUCO_KERNEL __launch_bounds__(roaring_directory_threads) void roaring_directory_
                 thrust::is_contiguous_iterator_v<OutputIt> &&
                 cuda::std::is_integral_v<key_type> &&
                 (sizeof(key_type) == 4 || sizeof(key_type) == 8)) {
-    // Start the second coalesced load before the first directory search.
-    auto const pair_stride = 2 * stride;
-    auto const paired_end  = (count / pair_stride) * pair_stride;
-    for (; i < paired_end; i += pair_stride) {
-      key_type first_key  = *(first + i);
-      key_type second_key = *(first + i + stride);
-      asm volatile("" : "+v"(first_key), "+v"(second_key));
-      *(output + i)          = lookup(first_key);
-      *(output + i + stride) = lookup(second_key);
+    auto const query_stripes = [&](auto width) {
+      constexpr auto items   = decltype(width)::value;
+      auto const batch_size  = items * stride;
+      auto const batch_end   = (count / batch_size) * batch_size;
+      for (; i < batch_end; i += batch_size) {
+        key_type keys[items];
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+          keys[j] = *(first + i + j * stride);
+        }
+        // Issue the coalesced loads before starting the directory searches.
+        if constexpr (items == roaring_wide_query_stripes) {
+          asm volatile("" : "+v"(keys[0]), "+v"(keys[1]), "+v"(keys[2]), "+v"(keys[3]),
+                            "+v"(keys[4]), "+v"(keys[5]), "+v"(keys[6]), "+v"(keys[7]));
+        } else {
+          asm volatile("" : "+v"(keys[0]), "+v"(keys[1]));
+        }
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+          *(output + i + j * stride) = lookup(keys[j]);
+        }
+      }
+    };
+
+    if constexpr (WideStripes) {
+      query_stripes(cuda::std::integral_constant<int, roaring_wide_query_stripes>{});
     }
+    query_stripes(cuda::std::integral_constant<int, 2>{});
   }
 #endif
   for (; i < count; i += stride) {
@@ -146,7 +165,15 @@ __host__ void launch_roaring_directory(Impl impl,
   constexpr auto items_per_block = 8 * roaring_directory_threads;
   auto const full_grid = count / items_per_block + (count % items_per_block != 0);
   auto const grid = cuda::std::min<cuda::std::int64_t>(full_grid, 2048);
-  roaring_directory_contains<Mode><<<grid, roaring_directory_threads, 0, stream.get()>>>(
+  if constexpr (Mode != roaring_directory_mode::two_ranges) {
+    // Keep the lighter kernel when the batch cannot fill a wide group of stripes.
+    if (count >= roaring_wide_query_stripes * grid * roaring_directory_threads) {
+      roaring_directory_contains<Mode, true><<<grid, roaring_directory_threads, 0, stream.get()>>>(
+        impl, first, count, output);
+      return;
+    }
+  }
+  roaring_directory_contains<Mode, false><<<grid, roaring_directory_threads, 0, stream.get()>>>(
     impl, first, count, output);
 }
 
