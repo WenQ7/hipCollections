@@ -696,8 +696,13 @@ class open_addressing_impl {
   {
     auto const always_true = thrust::constant_iterator<bool>{true};
 
-    this->find_if_async(
-      first, last, always_true, cuda::std::identity{}, output_begin, container_ref, stream);
+    this->find_if_async(first,
+                        last,
+                        always_true,
+                        detail::open_addressing_ns::unconditional_find{},
+                        output_begin,
+                        container_ref,
+                        stream);
   }
 
   /**
