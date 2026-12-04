@@ -108,6 +108,18 @@ class probing_iterator {
     return temp;
   }
 
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+  // The built-in cooperative probes add the lane rank to the start for one-slot buckets.
+  template <class Group>
+  [[nodiscard]] __device__ probing_iterator broadcast_start(Group group,
+                                                             unsigned source_rank) const noexcept
+  {
+    auto const start = group.shfl(curr_index_, source_rank);
+    auto const step  = group.shfl(step_size_, source_rank);
+    return {start - source_rank + group.thread_rank(), step, upper_bound_};
+  }
+#endif
+
  private:
   size_type curr_index_;
   size_type step_size_;
