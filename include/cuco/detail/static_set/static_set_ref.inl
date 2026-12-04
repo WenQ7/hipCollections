@@ -574,6 +574,7 @@ class operator_impl<op::contains_tag,
   using ref_type   = static_set_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>;
   using key_type   = typename base_type::key_type;
   using value_type = typename base_type::value_type;
+  using default_hasher = cuco::default_hash_function<key_type>;
 
   static constexpr auto cg_size     = base_type::cg_size;
   static constexpr auto bucket_size = base_type::bucket_size;
@@ -581,6 +582,16 @@ class operator_impl<op::contains_tag,
  public:
   static constexpr bool bulk_contains_pair_enabled =
     cg_size == 4 && bucket_size == 1 && (sizeof(value_type) == 4 || sizeof(value_type) == 8);
+  static constexpr bool bulk_contains_vector_window_enabled =
+    bulk_contains_pair_enabled && cuda::std::is_integral_v<key_type> &&
+    (cuda::std::is_same_v<ProbingScheme, cuco::linear_probing<4, default_hasher>> ||
+     cuda::std::is_same_v<ProbingScheme, cuco::double_hashing<4, default_hasher>>);
+
+  template <typename ProbeKey>
+  [[nodiscard]] __device__ bool contains_vector_window(ProbeKey key) const noexcept
+  {
+    return static_cast<ref_type const&>(*this).impl_.contains_vector_window(key);
+  }
 
   /**
    * @brief Indicates whether the probe key `key` was inserted into the container.

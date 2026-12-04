@@ -619,6 +619,25 @@ class open_addressing_impl {
 
 #if defined(CUCO_GFX938_PAIRED_CONTAINS) && CUCO_GFX938_PAIRED_CONTAINS
     if constexpr (uses_paired_contains<Ref>) {
+      if constexpr (Ref::bulk_contains_vector_window_enabled) {
+        constexpr auto alignment = cg_size * sizeof(value_type);
+        constexpr auto slots_per_l2 = (8u << 20) / sizeof(value_type);
+        constexpr auto small_limit = (sizeof(value_type) == 4 ? 4u : 1u) * slots_per_l2;
+        auto const capacity = storage_.capacity();
+        // Four-slot reads regress at intermediate capacities and on large 64-bit key tables.
+        auto const use_vector =
+          capacity <= small_limit || (sizeof(value_type) == 4 && capacity >= 32u * slots_per_l2);
+        if (use_vector &&
+            (reinterpret_cast<std::uintptr_t>(storage_.data()) & (alignment - 1)) == 0) {
+          auto const grid = cuco::detail::grid_stride_launch_limit(
+            cuco::detail::grid_size(num_keys, 1, cuco::detail::default_stride(), block_size),
+            block_size);
+          detail::open_addressing_ns::contains_vector_window_if_n<block_size>
+            <<<grid, block_size, 0, stream.get()>>>(
+              first, num_keys, stencil, pred, output_begin, container_ref);
+          return;
+        }
+      }
       auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
       detail::open_addressing_ns::contains_paired_if_n<cg_size, block_size>
         <<<blocks, block_size, 0, stream.get()>>>(
