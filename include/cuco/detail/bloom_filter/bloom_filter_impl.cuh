@@ -810,9 +810,9 @@ class bloom_filter_impl {
       auto const* data = words_ + static_cast<std::size_t>(index) * words_per_block + lane;
       unsigned present = 1;
 #pragma unroll
-      for (unsigned i = 0; i < 4; ++i) {
-        auto const bit = static_cast<unsigned>(h >> (5 * (2 * i + lane))) & 31u;
-        present &= data[2 * i] >> bit;
+      for (unsigned word = 0; word < 4; ++word) {
+        auto const bit = static_cast<unsigned>(h >> (5 * (2 * word + lane))) & 31u;
+        present &= data[2 * word] >> bit;
       }
       return present;
     };
@@ -820,6 +820,21 @@ class bloom_filter_impl {
     auto const second_matches = check(hash1, block1);
     auto const matches = first_matches | (second_matches << 1);
     return matches & tile.shfl_xor(matches, 1);
+  }
+
+  template <class ProbeKey>
+  [[nodiscard]] __device__ bool contains_single_bits(ProbeKey const& key) const
+  {
+    auto const hash = policy_.hash(key);
+    auto const block = policy_.block_index(hash, num_blocks_);
+    auto const data = vec_load_words<words_per_block>(block * words_per_block);
+    unsigned present = 1;
+#pragma unroll
+    for (unsigned i = 0; i < words_per_block; ++i) {
+      auto const bit = static_cast<unsigned>(hash >> (5 * i)) & 31u;
+      present &= data[i] >> bit;
+    }
+    return present != 0;
   }
 
   template <class InputIt, class StencilIt, class Predicate, class OutputIt>
@@ -893,6 +908,19 @@ class bloom_filter_impl {
     }
 #endif
 
+#if defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+    if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
+      // In the smaller working-set range, test each bit directly instead of forming a word mask.
+      if (num_keys >= (1u << 16) && filter_blocks <= 6 * blocks_per_l2 &&
+          policy_.pattern_bits() == words_per_block) {
+        bloom_filter_ns::contains_single_bits_if<block_size>
+          <<<grid_size, block_size, 0, stream.get()>>>(
+            first, num_keys, stencil, pred, output_begin, *this);
+        return;
+      }
+    }
+#endif
     detail::bloom_filter_ns::contains_if_n<cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
         first, num_keys, stencil, pred, output_begin, *this);
