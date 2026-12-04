@@ -1135,45 +1135,64 @@ class open_addressing_ref_impl {
     bucket_type bucket_slots) const noexcept
   {
     auto const init_idx = *probing_iter;
-    auto const miss = [&]() {
-      if constexpr (ReturnPayload) {
-        return this->empty_value_sentinel();
-      } else {
-        return this->end();
+    auto const bucket_state = [&]() {
+      for (auto i = 0; i < bucket_size; ++i) {
+        auto const state = this->predicate_.template operator()<is_insert::NO>(
+          key, this->extract_key(bucket_slots[i]));
+        if (state != detail::equal_result::UNEQUAL) {
+          return bucket_probing_results{state, i};
+        }
       }
+      return bucket_probing_results{detail::equal_result::UNEQUAL, -1};
     };
 
-    while (true) {
-      auto const [state, intra_bucket_index] = [&]() {
-        auto res = detail::equal_result::UNEQUAL;
-        for (auto i = 0; i < bucket_size; ++i) {
-          res = this->predicate_.template operator()<is_insert::NO>(
-            key, this->extract_key(bucket_slots[i]));
-          if (res != detail::equal_result::UNEQUAL) { return bucket_probing_results{res, i}; }
+    if constexpr (ReturnPayload) {
+      auto const missing = this->empty_value_sentinel();
+      auto const probe = [&](auto continued) {
+        auto const [state, intra_bucket_index] = bucket_state();
+        constexpr bool skip_full_window = decltype(continued)::value;
+        if (!skip_full_window || group.any(state != detail::equal_result::UNEQUAL)) {
+          auto const matches = group.ballot(state == detail::equal_result::EQUAL);
+          if (matches) {
+            auto const owner = detail::__FFS(static_cast<lane_mask>(matches)) - 1;
+            auto const slot  = bucket_size == 1 || intra_bucket_index < 0 ? 0 : intra_bucket_index;
+            auto const found = group.shfl(this->extract_payload(bucket_slots[slot]), owner);
+            return cuda::std::pair{found, true};
+          }
+          if (skip_full_window || group.any(state == detail::equal_result::EMPTY)) {
+            return cuda::std::pair{missing, true};
+          }
         }
-        // returns dummy index `-1` for UNEQUAL
-        return bucket_probing_results{res, -1};
-      }();
+        return cuda::std::pair{missing, false};
+      };
 
-      auto const group_finds_match = group.ballot(state == detail::equal_result::EQUAL);
-      if (group_finds_match) {
-        auto const src_lane = detail::__FFS((lane_mask)group_finds_match) - 1;
-        auto const slot = bucket_size == 1 or intra_bucket_index < 0 ? 0 : intra_bucket_index;
-        if constexpr (ReturnPayload) {
-          return group.shfl(this->extract_payload(bucket_slots[slot]), src_lane);
-        } else {
+      // Check the initial window for a match first. On later probes, skip full windows
+      // without a match using a single vote.
+      auto result = probe(cuda::std::false_type{});
+      while (!result.second) {
+        ++probing_iter;
+        if (*probing_iter == init_idx) { return missing; }
+        bucket_slots = load_find_bucket<true>(*probing_iter);
+        result       = probe(cuda::std::true_type{});
+      }
+      return result.first;
+    } else {
+      while (true) {
+        auto const [state, intra_bucket_index] = bucket_state();
+        auto const matches = group.ballot(state == detail::equal_result::EQUAL);
+        if (matches) {
+          auto const owner = detail::__FFS(static_cast<lane_mask>(matches)) - 1;
+          auto const slot = bucket_size == 1 || intra_bucket_index < 0 ? 0 : intra_bucket_index;
           auto const address = group.shfl(
-            reinterpret_cast<intptr_t>(this->get_slot_ptr(*probing_iter, slot)), src_lane);
+            reinterpret_cast<intptr_t>(this->get_slot_ptr(*probing_iter, slot)), owner);
           return iterator{reinterpret_cast<value_type*>(address)};
         }
+        if (group.any(state == detail::equal_result::EMPTY)) { return this->end(); }
+
+        ++probing_iter;
+        if (*probing_iter == init_idx) { return this->end(); }
+        bucket_slots = load_find_bucket<false>(*probing_iter);
       }
-
-      // Find an empty slot, meaning that the probe key isn't present in the container
-      if (group.any(state == detail::equal_result::EMPTY)) { return miss(); }
-
-      ++probing_iter;
-      if (*probing_iter == init_idx) { return miss(); }
-      bucket_slots = load_find_bucket<ReturnPayload>(*probing_iter);
     }
   }
 
