@@ -98,6 +98,38 @@ TEST_CASE("Bloom merge and intersection support owning and reference APIs")
   CHECK_THROWS_AS(left.ref().intersect(incompatible.ref()), cuco::logic_error);
 }
 
+TEST_CASE("Bloom paired lookups preserve odd batches and nondefault patterns")
+{
+  using key_type = std::int64_t;
+  using policy = cuco::default_filter_policy<cuco::xxhash_64<key_type>, std::uint32_t, 8>;
+  using filter_type =
+    cuco::bloom_filter<key_type, cuco::extent<std::uint32_t>, cuda::thread_scope_device, policy>;
+  constexpr auto count = (1 << 20) + 1;
+  constexpr std::uint32_t blocks = 7 * ((8u << 20) / 32);
+  auto const first = thrust::make_counting_iterator(key_type{0});
+  auto const present = device_values<key_type>({0, 3, count / 2, count - 1});
+  for (auto const bits : {8u, 9u}) {
+    CAPTURE(bits);
+    filter_type filter{blocks, {}, policy{bits}};
+    filter.add(present.begin(), present.end());
+    thrust::device_vector<std::uint8_t> output(count);
+    thrust::device_vector<std::uint8_t> reference(count);
+    filter.contains(first, first + count, output.begin());
+    filter.contains_if(first,
+                       first + count,
+                       thrust::constant_iterator<bool>{true},
+                       cuda::std::identity{},
+                       reference.begin());
+    thrust::host_vector<std::uint8_t> observed = output;
+    thrust::host_vector<std::uint8_t> expected = reference;
+    CHECK(observed == expected);
+    CHECK(observed.front() == 1);
+    CHECK(observed.back() == 1);
+    CHECK(observed[3] == 1);
+    CHECK(observed[count / 2] == 1);
+  }
+}
+
 TEST_CASE("HyperLogLog conditional input matches the same prefiltered input")
 {
   thrust::host_vector<int> host(200);

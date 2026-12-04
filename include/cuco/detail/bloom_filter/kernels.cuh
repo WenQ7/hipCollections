@@ -160,4 +160,21 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
   }
 }
 
+template <int BlockSize, class InputIt, class OutputIt, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
+  InputIt first, cuco::detail::index_type n, OutputIt output, Ref ref)
+{
+  auto const tile =
+    cooperative_groups::tiled_partition<2>(cooperative_groups::this_thread_block());
+  auto const stride = cuco::detail::grid_stride();
+  for (auto i = cuco::detail::global_thread_id() & ~cuco::detail::index_type{1}; i < n;
+       i += stride) {
+    auto const matches = ref.contains_interleaved_pair(tile, first, i, n);
+    if (tile.thread_rank() == 0) {
+      *(output + i) = static_cast<bool>(matches & 1);
+      if (i + 1 < n) { *(output + i + 1) = static_cast<bool>(matches & 2); }
+    }
+  }
+}
+
 }  // namespace cuco::detail::bloom_filter_ns
