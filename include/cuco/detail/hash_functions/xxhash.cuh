@@ -167,6 +167,16 @@ struct XXHash_32 {
     h32 += size;
 
 #if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    // Start the suffix reads before mixing the remaining complete words.
+    auto const tail_size = static_cast<unsigned>(size % 4);
+    auto const suffix    = static_cast<std::size_t>(size) & ~std::size_t{3};
+    std::uint32_t two_bytes{};
+    std::uint32_t last_byte{};
+    if (tail_size >= 2) { two_bytes = load_chunk<std::uint16_t>(bytes + suffix, 0); }
+    if (tail_size & 1u) {
+      last_byte = cuda::std::to_integer<std::uint32_t>(bytes[suffix + (tail_size & 2u)]);
+    }
+
     auto const tail_bytes = static_cast<std::size_t>(size) & 15u;
     if (tail_bytes & 8u) {
       auto const first_word  = load_chunk<std::uint32_t>(bytes, offset / 4);
@@ -178,20 +188,14 @@ struct XXHash_32 {
     if (tail_bytes & 4u) {
       auto const word = load_chunk<std::uint32_t>(bytes, offset / 4);
       h32 = rotl32(h32 + word * prime3, 17) * prime4;
-      offset += 4;
     }
 
-    // Read two complete tail bytes together, then handle a possible last byte.
-    auto const tail_size = static_cast<unsigned>(size % 4);
     if (tail_size >= 2) {
-      auto const two_bytes = load_chunk<std::uint16_t>(bytes + offset, 0);
       h32 = rotl32(h32 + (two_bytes & 255u) * prime5, 11) * prime1;
-      h32 = rotl32(h32 + static_cast<std::uint32_t>(two_bytes >> 8) * prime5, 11) * prime1;
-      offset += 2;
+      h32 = rotl32(h32 + (two_bytes >> 8) * prime5, 11) * prime1;
     }
     if (tail_size & 1u) {
-      auto const byte = cuda::std::to_integer<std::uint32_t>(bytes[offset]);
-      h32 = rotl32(h32 + byte * prime5, 11) * prime1;
+      h32 = rotl32(h32 + last_byte * prime5, 11) * prime1;
     }
 #else
     // remaining data can be processed in 4-byte chunks
