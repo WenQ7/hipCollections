@@ -960,6 +960,23 @@ class bloom_filter_impl {
     return present != 0;
   }
 
+  template <class CG, class ProbeKey>
+  [[nodiscard]] __device__ bool contains_stencil_tile(CG group, ProbeKey const& key) const
+  {
+    static_assert(tile_size_v<CG> == 2 && words_per_block == 8 && sizeof(word_type) == 4);
+    auto const hash  = policy_.hash(key);
+    auto const block = policy_.block_index(hash, num_blocks_);
+    auto const lane  = group.thread_rank();
+    using half_type  = cuda::std::array<word_type, 4>;
+    auto const* data = words_ + static_cast<std::size_t>(block) * words_per_block + lane * 4u;
+    half_type words;
+    __builtin_memcpy(&words, __builtin_assume_aligned(data, sizeof(half_type)), sizeof(words));
+    auto const bits = static_cast<unsigned>(hash >> (lane * 20u));
+    auto const present = ((words[0] >> (bits & 31u)) & (words[1] >> ((bits >> 5) & 31u)) &
+                          (words[2] >> ((bits >> 10) & 31u)) & (words[3] >> ((bits >> 15) & 31u))) & 1u;
+    return group.all(present != 0);
+  }
+
   template <class InputIt, class StencilIt, class Predicate, class OutputIt>
   __host__ void contains_if(InputIt first,
                             InputIt last,
@@ -992,6 +1009,22 @@ class bloom_filter_impl {
     // cache-friendly range. Keep the smaller grid for short batches and small filters.
     constexpr auto blocks_per_l2 = (8u << 20) / (words_per_block * sizeof(word_type));
     auto const filter_blocks = static_cast<cuda::std::size_t>(num_blocks_);
+#if defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+    if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
+      if (num_keys >= (1u << 16) && filter_blocks >= 7 * blocks_per_l2 &&
+          filter_blocks <= 64u * blocks_per_l2 && policy_.pattern_bits() == words_per_block &&
+          (reinterpret_cast<std::uintptr_t>(words_) & 15u) == 0) {
+        constexpr auto threads = cuco::detail::default_block_size();
+        auto const grid =
+          cuco::detail::grid_size(num_keys, 1, cuco::detail::default_stride(), threads);
+        if (grid <= UINT32_MAX / threads) {
+          bloom_filter_ns::contains_paired_stencil_n<threads>
+            <<<grid, threads, 0, stream.get()>>>(first, num_keys, stencil, pred, output_begin, *this);
+          return;
+        }
+      }
+    }
+#endif
     if constexpr (!has_configured_layout && words_per_block == 8 && sizeof(word_type) == 4) {
       if (num_keys >= (1u << 16) && filter_blocks >= 7 * blocks_per_l2) {
         constexpr auto threads = cuco::detail::default_block_size();
