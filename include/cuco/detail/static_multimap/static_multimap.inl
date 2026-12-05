@@ -239,7 +239,7 @@ bool static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, 
       }
       constexpr int threads = 256;
       auto const grid = cuco::detail::grid_size(n, 1, 1, threads);
-      using divisor = cuco::detail::gfx938_multimap::bucket_divisor;
+      using divisor = cuco::detail::gfx938_bucket_divisor;
       auto const hashes = view.hash_function();
       auto const size = static_cast<std::uint32_t>(buckets);
       auto const launch = [&](auto* counter) {
@@ -1110,7 +1110,7 @@ OutputIt static_multimap<Key, Value, Scope, Allocator, ProbeSequence>::retrieve(
       constexpr int queries_per_block = 1024;
       auto const num_blocks = (num_keys - 1) / queries_per_block + 1;
       auto const size       = static_cast<std::uint32_t>(bucket_count);
-      using divisor         = detail::gfx938_multimap::bucket_divisor;
+      using divisor         = detail::gfx938_bucket_divisor;
       // The dispatch packet stores its work-item count in a 32-bit field.
       if (num_blocks <= UINT32_MAX / threads) {
         detail::gfx938_multimap::retrieve<threads, queries_per_block>

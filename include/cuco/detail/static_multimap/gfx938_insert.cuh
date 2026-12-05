@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include <cuco/detail/static_multimap/gfx938_bucket.cuh>
+#include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 
 #include <cuda/atomic>
@@ -63,8 +63,8 @@ __device__ inline bool claim_remaining(Slot* slots,
                                       std::uint64_t value,
                                       Key key,
                                       Hash secondary_hash,
-                                      bucket_divisor buckets,
-                                      bucket_divisor steps)
+                                      gfx938_bucket_divisor buckets,
+                                      gfx938_bucket_divisor steps)
 {
   using atomic_slot = cuda::atomic_ref<std::uint64_t, Scope>;
   auto bucket = home;
@@ -99,8 +99,8 @@ CUCO_KERNEL __launch_bounds__(Threads) void insert(InputIt first,
                                                    Ref ref,
                                                    Hash primary_hash,
                                                    Hash secondary_hash,
-                                                   bucket_divisor buckets,
-                                                   bucket_divisor steps,
+                                                   gfx938_bucket_divisor buckets,
+                                                   gfx938_bucket_divisor steps,
                                                    StencilIt stencil,
                                                    Predicate pred,
                                                    Counter* counter)

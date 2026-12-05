@@ -33,6 +33,10 @@
 
 #include <cuco/detail/bitwise_compare.cuh>
 #include <cuco/detail/storage/storage_base.cuh>
+#if defined(CUCO_GFX938_PAIRED_COUNT) && CUCO_GFX938_PAIRED_COUNT
+#include <cuco/detail/static_multiset/gfx938_count.cuh>
+#include <cuco/detail/storage/counter_storage.cuh>
+#endif
 #if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
 #include <cuco/detail/static_multiset/gfx938_retrieve.cuh>
 #include <cuco/detail/storage/counter_storage.cuh>
@@ -524,6 +528,49 @@ typename static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator,
 static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::count(
   InputIt first, InputIt last, cuda::stream_ref stream) const
 {
+#if defined(CUCO_GFX938_PAIRED_COUNT) && CUCO_GFX938_PAIRED_COUNT
+  using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
+  using default_probe = cuco::double_hashing<4, cuco::default_hash_function<Key>>;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<probe_key, Key> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                cuda::std::is_same_v<ProbingScheme, default_probe> && bucket_size == 2 &&
+                cuda::std::is_unsigned_v<size_type> && sizeof(size_type) >= sizeof(std::uint32_t)) {
+    namespace native = detail::gfx938_multiset;
+    constexpr auto max_bytes = 256u << 20;
+    constexpr auto narrow_bytes = 64u << 20;
+    constexpr auto window_slots = native::slots_per_window;
+    auto const view = ref(op::count);
+    auto const extent = static_cast<size_type>(view.bucket_extent());
+    auto const n = detail::distance(first, last);
+    auto const aligned = (reinterpret_cast<std::uintptr_t>(view.storage_ref().data()) & 15u) == 0;
+    // Compact tables sustain more independent probes per wave. Use the paired count
+    // for large tables, where overlapping their separate window reads hides memory latency.
+    if (n >= (1 << 16) && extent <= max_bytes / sizeof(Key) && extent % window_slots == 0 &&
+        extent / window_slots > 2 && aligned &&
+        view.empty_key_sentinel() == view.erased_key_sentinel()) {
+      using divisor = detail::gfx938_bucket_divisor;
+      auto const windows = static_cast<std::uint32_t>(extent / window_slots);
+      auto const hashes = view.hash_function();
+      auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator()};
+      counter.reset(stream);
+      auto launch = [&](auto group_width) {
+        constexpr auto width = decltype(group_width)::value;
+        constexpr auto threads = native::count_block_size;
+        auto const blocks = detail::grid_size(n, width, 1, threads);
+        native::count_windows<width>
+          <<<detail::bulk_grid_limit_gfx938(blocks), threads, 0, stream.get()>>>(
+            first, n, view, cuda::std::get<0>(hashes), cuda::std::get<1>(hashes),
+            divisor{windows}, divisor{windows - 1}, counter.data());
+      };
+      if (extent <= narrow_bytes / sizeof(Key)) {
+        launch(cuda::std::integral_constant<int, 2>{});
+      } else {
+        launch(cuda::std::integral_constant<int, 4>{});
+      }
+      return counter.load_to_host(stream);
+    }
+  }
+#endif
   return impl_->count(first, last, ref(op::count), stream);
 }
 

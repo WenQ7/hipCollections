@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include <cuco/detail/static_multimap/gfx938_bucket.cuh>
+#include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/pair.cuh>
 
@@ -33,8 +33,8 @@ CUCO_KERNEL __launch_bounds__(Threads) void retrieve(InputIt first,
                                                      Hash primary,
                                                      Hash secondary,
                                                      Eq equal,
-                                                     bucket_divisor buckets,
-                                                     bucket_divisor step_divisor)
+                                                     gfx938_bucket_divisor buckets,
+                                                     gfx938_bucket_divisor step_divisor)
 {
   namespace cg           = cooperative_groups;
   using pair_type        = typename View::value_type;

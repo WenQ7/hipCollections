@@ -38,7 +38,7 @@
 TEST_CASE("gfx938 multimap bucket reduction agrees with unsigned remainder")
 {
   for (std::uint32_t d : {2u, 3u, 127u, 128u, 129u, 12500017u, 0x80000001u, UINT32_MAX}) {
-    cuco::detail::gfx938_multimap::bucket_divisor divisor{d};
+    cuco::detail::gfx938_bucket_divisor divisor{d};
     for (auto h : {0u, 1u, d-1, d, static_cast<std::uint32_t>(d+1u), UINT32_MAX}) {
       REQUIRE(divisor.remainder(h) == h % d);
     }
