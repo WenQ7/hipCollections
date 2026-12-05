@@ -7,11 +7,11 @@
 
 #include <cstdint>
 
-namespace cuco::detail::gfx938_multimap {
+namespace cuco::detail {
 
 // Construct on the host for a divisor >= 2. The high product gives the exact quotient or one less.
-struct bucket_divisor {
-  explicit constexpr bucket_divisor(std::uint32_t d)
+struct gfx938_bucket_divisor {
+  explicit constexpr gfx938_bucket_divisor(std::uint32_t d)
     : divisor{d}, reciprocal{static_cast<std::uint32_t>((std::uint64_t{1} << 32) / d)}
   {
   }
@@ -27,4 +27,4 @@ struct bucket_divisor {
   std::uint32_t reciprocal;
 };
 
-}  // namespace cuco::detail::gfx938_multimap
+}  // namespace cuco::detail

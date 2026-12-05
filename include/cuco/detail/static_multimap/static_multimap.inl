@@ -237,7 +237,7 @@ bool static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, 
       }
       constexpr int threads = 256;
       auto const grid = cuco::detail::grid_size(n, 1, 1, threads);
-      using divisor = cuco::detail::gfx938_multimap::bucket_divisor;
+      using divisor = cuco::detail::gfx938_bucket_divisor;
       auto const hashes = view.hash_function();
       auto const size = static_cast<std::uint32_t>(buckets);
       auto const launch = [&](auto* counter) {

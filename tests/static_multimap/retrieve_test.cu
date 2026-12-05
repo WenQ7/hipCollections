@@ -26,6 +26,65 @@
 #include <thrust/sort.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
+#include <catch2/catch_test_macros.hpp>
+#include <thrust/host_vector.h>
+
+#include <algorithm>
+#include <utility>
+#include <vector>
+
+TEST_CASE("gfx938 multimap bucket reduction agrees with unsigned remainder")
+{
+  for (std::uint32_t d : {2u, 3u, 127u, 128u, 129u, 12500017u, 0x80000001u, UINT32_MAX}) {
+    cuco::detail::gfx938_bucket_divisor divisor{d};
+    for (auto h : {0u, 1u, d-1, d, static_cast<std::uint32_t>(d+1u), UINT32_MAX}) {
+      REQUIRE(divisor.remainder(h) == h % d);
+    }
+    std::uint32_t h = 0x7fd32a91u;
+    for (int i = 0; i < 64; ++i) {
+      h = h * 1664525u + 1013904223u;
+      REQUIRE(divisor.remainder(h) == h % d);
+    }
+  }
+}
+
+TEST_CASE("gfx938 multimap retrieves duplicate values across buckets and a partial wave")
+{
+  using pair_type = cuco::pair<std::int32_t, std::int32_t>;
+  cuco::static_multimap<std::int32_t, std::int32_t> map{
+    512, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{-1}};
+  thrust::host_vector<pair_type> rows(261);
+  for (int i = 0; i < 261; ++i) { rows[i] = pair_type{i % 3 == 0 ? -7 : 42, i}; }
+  thrust::device_vector<pair_type> stored = rows;
+  map.insert(stored.begin(), stored.end());
+  thrust::host_vector<std::int32_t> queries(137);
+  std::vector<std::pair<int, int>> expected;
+  for (int i = 0; i < 137; ++i) {
+    int const key = (i % 3 == 0) ? 12345 : ((i % 3 == 1) ? 42 : -7);
+    queries[i] = key;
+    for (auto const& row : rows) {
+      if (row.first == key) { expected.emplace_back(key, row.second); }
+    }
+  }
+  thrust::device_vector<std::int32_t> probes = queries;
+  pair_type const guard{-5, -17};
+  thrust::device_vector<pair_type> output(expected.size() + 2, guard);
+  auto const begin = output.begin() + 1;
+  auto const end = map.retrieve(probes.begin(), probes.end(), thrust::make_discard_iterator(), begin).second;
+  REQUIRE(static_cast<std::size_t>(end - begin) == expected.size());
+  thrust::host_vector<pair_type> host = output;
+  REQUIRE(host.front() == guard);
+  REQUIRE(host.back() == guard);
+  std::vector<std::pair<int, int>> actual;
+  for (std::size_t i = 1; i + 1 < host.size(); ++i) {
+    actual.emplace_back(host[i].first, host[i].second);
+  }
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  REQUIRE(actual == expected);
+}
+#endif
 
 struct custom_key_eq {
   template <typename T>
