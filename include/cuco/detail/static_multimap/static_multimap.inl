@@ -194,6 +194,29 @@ template <typename InputIt>
 void static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::
   insert_async(InputIt first, InputIt last, cuda::stream_ref stream) noexcept
 {
+  if (this->template try_packed_insert<false, false>(first, last, nullptr, nullptr, stream, nullptr)) {
+    return;
+  }
+  impl_->insert_async(first, last, ref(op::insert), stream);
+}
+
+template <class Key,
+          class T,
+          class Extent,
+          cuda::thread_scope Scope,
+          class KeyEqual,
+          class ProbingScheme,
+          class Allocator,
+          class Storage>
+template <bool Masked, bool Counted, class InputIt, class StencilIt, class Predicate>
+bool static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::
+  try_packed_insert([[maybe_unused]] InputIt first,
+                    [[maybe_unused]] InputIt last,
+                    [[maybe_unused]] StencilIt stencil,
+                    [[maybe_unused]] Predicate pred,
+                    [[maybe_unused]] cuda::stream_ref stream,
+                    [[maybe_unused]] size_type* inserted) noexcept(!Counted)
+{
 #if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
   using default_probe = cuco::double_hashing<8, cuco::default_hash_function<Key>>;
   using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
@@ -208,20 +231,35 @@ void static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, 
     if (extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
         view.empty_key_sentinel() == view.erased_key_sentinel()) {
       auto const n = cuco::detail::distance(first, last);
-      if (n == 0) { return; }
+      if (n == 0) {
+        if constexpr (Counted) { *inserted = 0; }
+        return true;
+      }
       constexpr int threads = 256;
       auto const grid = cuco::detail::grid_size(n, 1, 1, threads);
       using divisor = cuco::detail::gfx938_multimap::bucket_divisor;
-      auto const [primary_hash, secondary_hash] = view.hash_function();
+      auto const hashes = view.hash_function();
       auto const size = static_cast<std::uint32_t>(buckets);
-      cuco::detail::gfx938_multimap::insert<threads, Scope>
-        <<<cuco::detail::bulk_grid_limit_gfx938(grid), threads, 0, stream.get()>>>(
-          first, n, view, primary_hash, secondary_hash, divisor{size}, divisor{size - 1});
-      return;
+      auto const launch = [&](auto* counter) {
+        cuco::detail::gfx938_multimap::insert<threads, Scope, Masked>
+          <<<cuco::detail::bulk_grid_limit_gfx938(grid), threads, 0, stream.get()>>>(
+            first, n, view, cuda::std::get<0>(hashes), cuda::std::get<1>(hashes),
+            divisor{size}, divisor{size - 1},
+            stencil, pred, counter);
+      };
+      if constexpr (Counted) {
+        cuco::detail::counter_storage<size_type, Scope, Allocator> counter{impl_->allocator()};
+        counter.reset(stream);
+        launch(counter.data());
+        *inserted = counter.load_to_host(stream);
+      } else {
+        launch(static_cast<void*>(nullptr));
+      }
+      return true;
     }
   }
 #endif
-  impl_->insert_async(first, last, ref(op::insert), stream);
+  return false;
 }
 
 template <class Key,
@@ -237,6 +275,10 @@ typename static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocat
 static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::insert_if(
   InputIt first, InputIt last, StencilIt stencil, Predicate pred, cuda::stream_ref stream)
 {
+  size_type inserted{};
+  if (this->template try_packed_insert<true, true>(first, last, stencil, pred, stream, &inserted)) {
+    return inserted;
+  }
   return impl_->insert_if(first, last, stencil, pred, ref(op::insert), stream);
 }
 
@@ -256,6 +298,9 @@ void static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, 
                   Predicate pred,
                   cuda::stream_ref stream) noexcept
 {
+  if (this->template try_packed_insert<true, false>(first, last, stencil, pred, stream, nullptr)) {
+    return;
+  }
   impl_->insert_if_async(first, last, stencil, pred, ref(op::insert), stream);
 }
 

@@ -951,6 +951,14 @@ class static_multimap {
   [[nodiscard]] auto ref(Operators... ops) const noexcept;
 
  private:
+  template <bool Masked, bool Counted, class InputIt, class StencilIt, class Predicate>
+  bool try_packed_insert(InputIt first,
+                         InputIt last,
+                         StencilIt stencil,
+                         Predicate pred,
+                         cuda::stream_ref stream,
+                         size_type* inserted) noexcept(!Counted);
+
   std::unique_ptr<impl_type> impl_;   ///< Static map implementation
   mapped_type empty_value_sentinel_;  ///< Sentinel value that indicates an empty payload
 };
