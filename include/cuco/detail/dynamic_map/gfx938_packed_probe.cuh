@@ -152,6 +152,37 @@ __device__ probe_hit probe(Tile tile, View& view, slot_extent extent, std::uint3
   }
 }
 
+template <int QueryWidth, class Tile, class View>
+__device__ bool erase_probe(Tile tile,
+                            View& view,
+                            slot_extent extent,
+                            std::uint32_t hash,
+                            std::int32_t key,
+                            std::int32_t empty,
+                            slot_bits tombstone)
+{
+  if constexpr (QueryWidth == probe_width) {
+    auto window = read_window(packed_slots(view), extent, hash, tile.thread_rank());
+    while (true) {
+      auto const stored  = cuda::std::bit_cast<slot_value>(window.bits).first;
+      auto const matches = stored == key;
+      // Each submap has unique keys. The matching lane can erase its own slot after
+      // the same vote that determines whether the probe window ends the search.
+      if (tile.any(matches || stored == empty)) {
+        return matches && slot_atomic{window.slots[window.index]}.compare_exchange_strong(
+                            window.bits, tombstone, cuda::memory_order_relaxed);
+      }
+      window.index = extent.advance(window.index);
+      window.bits  = slot_atomic{window.slots[window.index]}.load(cuda::memory_order_relaxed);
+    }
+  } else {
+    auto hit = probe<QueryWidth>(tile, view, extent, hash, key, empty);
+    return hit && tile.thread_rank() == static_cast<unsigned>(hit.owner) &&
+           slot_atomic{*hit.slot}.compare_exchange_strong(
+             hit.bits, tombstone, cuda::memory_order_relaxed);
+  }
+}
+
 template <bool Erase, bool Contains, int QueryWidth, bool Contiguous = false,
           class InputIt, class OutputIt,
           class View, class Hash, class Counter>
@@ -182,25 +213,20 @@ CUCO_KERNEL __launch_bounds__(block_size) void query(InputIt first, std::int64_t
     auto const key = static_cast<std::int32_t>(*(first + i));
     auto const h = hash(key);
     auto const valid = key != empty && key != erased;
-    auto hit = valid ? probe<QueryWidth>(tile, a, a_extent, h, key, empty) : probe_hit{};
     if constexpr (Erase) {
-      auto const tombstone = cuda::std::bit_cast<slot_bits>(slot_value{erased, miss});
-      bool removed_first = false;
-      if (hit && tile.thread_rank() == static_cast<unsigned>(hit.owner)) {
-        removed_first = slot_atomic{*hit.slot}.compare_exchange_strong(
-          hit.bits, tombstone, cuda::memory_order_relaxed);
+      if (valid) {
+        auto const tombstone = cuda::std::bit_cast<slot_bits>(slot_value{erased, miss});
+        auto const removed_first =
+          erase_probe<QueryWidth>(tile, a, a_extent, h, key, empty, tombstone);
         removed += removed_first;
-      }
-      if (two && valid && !tile.any(removed_first)) {
-        hit = probe<QueryWidth>(tile, b, b_extent, h, key, empty);
-        if (hit && tile.thread_rank() == static_cast<unsigned>(hit.owner)) {
-          if (slot_atomic{*hit.slot}.compare_exchange_strong(
-                hit.bits, tombstone, cuda::memory_order_relaxed)) {
-            removed += std::uint64_t{1} << 32;
-          }
+        if (two && !tile.any(removed_first)) {
+          auto const removed_second =
+            erase_probe<QueryWidth>(tile, b, b_extent, h, key, empty, tombstone);
+          removed += std::uint64_t{removed_second} << 32;
         }
       }
     } else {
+      auto hit = valid ? probe<QueryWidth>(tile, a, a_extent, h, key, empty) : probe_hit{};
       if (!hit && two && valid) { hit = probe<QueryWidth>(tile, b, b_extent, h, key, empty); }
       if constexpr (Contains) {
         if (tile.thread_rank() == 0) { *(output + i) = static_cast<bool>(hit); }
