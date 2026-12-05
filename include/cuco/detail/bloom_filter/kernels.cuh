@@ -221,6 +221,32 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_if_n(InputIt first,
   }
 }
 
+template <class OutputIt>
+__device__ __forceinline__ void write_query_pair(cuco::detail::index_type i,
+                                                cuco::detail::index_type n,
+                                                OutputIt output,
+                                                unsigned matches)
+{
+  if constexpr (thrust::is_contiguous_iterator<OutputIt>::value) {
+    using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
+    if constexpr (cuda::std::is_same_v<value_type, bool> ||
+                  cuda::std::is_same_v<value_type, std::uint8_t>) {
+      auto* const out = thrust::unwrap_contiguous_iterator(output) + i;
+      if (i + 1 < n) {
+        // Store both contiguous results with the representation of the output type.
+        value_type const pair[]{static_cast<value_type>(matches & 1u),
+                                static_cast<value_type>((matches >> 1) & 1u)};
+        __builtin_memcpy(out, pair, sizeof(pair));
+      } else {
+        *out = static_cast<value_type>(matches & 1u);
+      }
+      return;
+    }
+  }
+  *(output + i) = static_cast<bool>(matches & 1u);
+  if (i + 1 < n) { *(output + i + 1) = static_cast<bool>(matches & 2u); }
+}
+
 template <int BlockSize, bool PackedLoads = false, class InputIt, class OutputIt, class Ref>
 CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
   InputIt first, cuco::detail::index_type n, OutputIt output, Ref ref)
@@ -231,28 +257,43 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_interleaved_pairs(
   for (auto i = cuco::detail::global_thread_id() & ~cuco::detail::index_type{1}; i < n;
        i += stride) {
     auto const matches = ref.template contains_interleaved_pair<PackedLoads>(tile, first, i, n);
-    if constexpr (thrust::is_contiguous_iterator<OutputIt>::value) {
-      using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
-      if constexpr (cuda::std::is_same_v<value_type, bool> ||
-                    cuda::std::is_same_v<value_type, std::uint8_t>) {
-        if (tile.thread_rank() == 0) {
-          auto* const out = thrust::unwrap_contiguous_iterator(output) + i;
-          if (i + 1 < n) {
-            // Store both contiguous results with the representation of the output type.
-            value_type const pair[]{static_cast<value_type>(matches & 1u),
-                                    static_cast<value_type>((matches >> 1) & 1u)};
-            __builtin_memcpy(out, pair, sizeof(pair));
-          } else {
-            *out = static_cast<value_type>(matches & 1u);
-          }
-        }
-        continue;
+    if (tile.thread_rank() == 0) { write_query_pair(i, n, output, matches); }
+  }
+}
+
+template <int BlockSize, class InputIt, class StencilIt, class Predicate, class OutputIt, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void contains_paired_stencil_n(
+  InputIt first,
+  cuco::detail::index_type n,
+  StencilIt stencil,
+  Predicate pred,
+  OutputIt output,
+  Ref ref)
+{
+  auto const tile =
+    cooperative_groups::tiled_partition<2>(cooperative_groups::this_thread_block());
+  auto const stride = cuco::detail::grid_stride();
+  for (auto i = cuco::detail::global_thread_id() & ~cuco::detail::index_type{1}; i < n;
+       i += stride) {
+    auto const j = i + tile.thread_rank();
+    bool const selected = j < n && static_cast<bool>(pred(*(stencil + j)));
+    auto const active_wave = __popcll(__ballot(selected));
+    unsigned matches = 0;
+    if (active_wave <= HIPCO_DEVICE_WAVEFRONT_SIZE / 4) {
+      // In a sparse wave, the selected lanes can issue their own lookups.
+      if (active_wave != 0) {
+        matches = tile.ballot(selected && ref.contains_single_bits(*(first + j)));
+      }
+    } else {
+      auto const active = tile.ballot(selected);
+      if (active == 3u) {
+        matches = ref.template contains_interleaved_pair<true>(tile, first, i, n);
+      } else if (active != 0) {
+        auto const index = i + (active == 2u);
+        if (ref.contains_stencil_tile(tile, *(first + index))) { matches = active; }
       }
     }
-    if (tile.thread_rank() == 0) {
-      *(output + i) = static_cast<bool>(matches & 1);
-      if (i + 1 < n) { *(output + i + 1) = static_cast<bool>(matches & 2); }
-    }
+    if (tile.thread_rank() == 0) { write_query_pair(i, n, output, matches); }
   }
 }
 
