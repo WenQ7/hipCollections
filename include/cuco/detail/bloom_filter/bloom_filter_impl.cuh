@@ -890,7 +890,7 @@ class bloom_filter_impl {
       }
     }
 #endif
-    auto const always_true = thrust::constant_iterator<bool>{true};
+    auto const always_true = cuda::constant_iterator<bool>{true};
     this->contains_if_async(first, last, always_true, cuda::std::identity{}, output_begin, stream);
   }
 
@@ -1288,7 +1288,7 @@ class bloom_filter_impl {
       bloom_filter_ns::write_covered_result<<<grid, threads, 0, stream.get()>>>(first, out, prefix, flags, *this);
       bloom_filter_ns::probe_nonuniform<threads><<<grid, threads, 0, stream.get()>>>(
         first, prefix, out, flags, *this);
-      contains_if_async(first + prefix, last, thrust::constant_iterator<bool>{true},
+      contains_if_async(first + prefix, last, cuda::constant_iterator<bool>{true},
                         cuda::std::identity{}, flags, stream);
       return true;
     }
@@ -1305,7 +1305,7 @@ class bloom_filter_impl {
     bloom_filter_ns::probe_block_coverage<threads>
       <<<cuda::std::min<cuco::detail::index_type>(grid, 131072), threads, 0, stream.get()>>>(
         first, prefix, out, flags, num_blocks, *this);
-    contains_if_async(first + prefix, last, thrust::constant_iterator<bool>{true},
+    contains_if_async(first + prefix, last, cuda::constant_iterator<bool>{true},
                       cuda::std::identity{}, flags, stream);
     return true;
   }

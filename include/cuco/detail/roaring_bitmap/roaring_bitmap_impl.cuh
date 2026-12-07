@@ -282,7 +282,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     auto const key = misaligned_load<cuda::std::uint16_t>(key_card);
     auto const cardinality = 1u + misaligned_load<cuda::std::uint16_t>(key_card + 2);
     auto const offset = metadata.container_offsets == 0
-                          ? metadata.implicit_container_offset(storage_ref_.data(), index)
+                          ? metadata.computed_offsets[index]
                           : misaligned_load<cuda::std::uint32_t>(
                               storage_ref_.container_offsets() + index * 4);
     auto const is_run =
@@ -493,7 +493,7 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
                           (Table == offset_table::detect &&
                            storage_ref_.metadata().container_offsets == 0);
     if (implicit) {
-      offset = storage_ref_.metadata().implicit_container_offset(storage_ref_.data(), index);
+      offset = storage_ref_.metadata().computed_offsets[index];
     } else {
       cuda::std::byte const* offset_ptr =
         storage_ref_.container_offsets() + index * sizeof(cuda::std::uint32_t);

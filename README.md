@@ -44,7 +44,6 @@ In order to build some standalone tests, please run the following from the root 
 # Current Limitations
 - No support for Windows.
 - No support for CUDA backend of HIP has been added yet.
-- `experimental::dynamic_map` is not supported.
 - On BW1101 (gfx938, DTK 26.10), HyperLogLog uses shared memory for sketches that fit the
   kernel's default per-block budget. Larger sketches use global memory when extra
   shared memory is unavailable.

@@ -109,8 +109,9 @@ struct equal_wrapper {
         return this->equal_to(lhs, rhs);
       }
     } else {
-      return cuco::detail::bitwise_compare(rhs, empty_sentinel_) ? equal_result::EMPTY
-                                                                 : this->equal_to(lhs, rhs);
+      if (cuco::detail::bitwise_compare(rhs, empty_sentinel_)) { return equal_result::EMPTY; }
+      if (cuco::detail::bitwise_compare(rhs, erased_sentinel_)) { return equal_result::UNEQUAL; }
+      return this->equal_to(lhs, rhs);
     }
   }
 };

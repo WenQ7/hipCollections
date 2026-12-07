@@ -37,13 +37,11 @@
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/detail/utility/math.cuh>
 
+#include <cuda/iterator>
 #include <cuda/std/iterator>
 #include <cuda/std/type_traits>
 
 #include <hip/hip_cooperative_groups.h>
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/permutation_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
 #include <thrust/type_traits/is_contiguous_iterator.h>
 
 #include <cstdint>
@@ -114,12 +112,12 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void add(InputIt first,
       auto const tail  = wave_items % width - start;
       auto const extra = tail <= 0 ? 0 : (tail >= tile_size ? tile_size : tail);
       auto const items = wave_items / width * tile_size + extra;
-      auto const input_index = [=] __device__(index_type i) {
-        return wave_start + start + (i / tile_size) * width + i % tile_size;
+      using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+      auto const load_key = [=] __device__(index_type i) -> input_type {
+        auto const index = wave_start + start + (i / tile_size) * width + i % tile_size;
+        return *(first + index);
       };
-      auto const indices =
-        thrust::make_transform_iterator(thrust::counting_iterator<index_type>{0}, input_index);
-      auto const input = thrust::make_permutation_iterator(first, indices);
+      auto const input = cuda::make_transform_iterator(cuda::counting_iterator<index_type>{0}, load_key);
       auto const tile  = cg::tiled_partition<tile_size, cg::thread_block>(cg::this_thread_block());
       ref.template add<SampleExisting, SingleBit, PairBatches>(tile, input, input + items);
       return;

@@ -26,7 +26,7 @@ namespace cuco::experimental {
 template <class T, class Allocator>
 roaring_bitmap<T, Allocator>::roaring_bitmap(
   detail::roaring_bitmap_builder<Allocator>& builder, Allocator const& alloc, cuda::stream_ref stream)
-  : storage_{builder.metadata(), alloc}
+  : storage_{builder.metadata(), alloc, stream}
 {
   builder.write(storage_.mutable_data(), stream);
 }

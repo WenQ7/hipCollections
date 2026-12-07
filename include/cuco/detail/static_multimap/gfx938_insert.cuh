@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <cuco/cuda_runtime_api.h>
 #include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 

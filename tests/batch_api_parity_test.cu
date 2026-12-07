@@ -77,10 +77,10 @@ struct counting_allocator : cuco::cuda_allocator<T> {
   {
   }
 
-  T* allocate(std::size_t count)
+  T* allocate(std::size_t count, cuda::stream_ref stream)
   {
     ++*allocations;
-    return cuco::cuda_allocator<T>::allocate(count);
+    return cuco::cuda_allocator<T>::allocate(count, stream);
   }
 };
 
@@ -330,7 +330,7 @@ TEST_CASE("Dynamic map preserves keys and values across growth and updates")
   using extent_type = cuco::extent<std::size_t>;
   cuco::dynamic_map<int, int> map{
     extent_type{32768}, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1}, cuco::erased_key<int>{-2}};
-  auto keys = device_values({0, 31, 1023, 2047, 3000});
+  auto keys = device_values({0, 31, 1023, 32767, 40000});
   thrust::device_vector<std::uint8_t> present(keys.size(), 77);
   map.contains(keys.begin(), keys.end(), present.begin());
   thrust::host_vector<std::uint8_t> empty = present;
@@ -356,7 +356,7 @@ TEST_CASE("Dynamic map preserves keys and values across growth and updates")
   map.find_async(keys.begin(), keys.end(), values.begin());
   map.contains(keys.begin(), keys.end(), present.begin());
   thrust::host_vector<int> actual = values;
-  CHECK((std::vector<int>(actual.begin(), actual.end()) == std::vector<int>{5, 99, -1, 2052, -1}));
+  CHECK((std::vector<int>(actual.begin(), actual.end()) == std::vector<int>{5, 99, -1, 32772, -1}));
   CHECK(map.size() == host.size() - 1);
   thrust::device_vector<int> all_keys(host.size()), all_values(host.size());
   auto const ends = map.retrieve_all(all_keys.begin(), all_values.begin());

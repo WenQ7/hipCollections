@@ -890,7 +890,7 @@ class open_addressing_impl {
     if (n == 0) { return 0; }
 
     auto counter =
-      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator()};
+      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator(), stream};
     counter.reset(stream);
     constexpr auto block_size = 256;
     auto const blocks = cuco::detail::grid_stride_launch_limit(
@@ -1015,7 +1015,7 @@ class open_addressing_impl {
     if (capacity == 0) { return output_begin; }
 
     auto counter =
-      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator()};
+      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator(), stream};
     counter.reset(stream);
     auto const load =
       detail::open_addressing_ns::get_slot<has_payload, storage_ref_type>{this->storage_ref()};
@@ -1504,7 +1504,7 @@ class open_addressing_impl {
 
     using counter_type = detail::counter_storage<size_type, thread_scope, allocator_type>;
     auto counter       = counter_type{this->allocator(), stream};
-    counter.reset(stream.get());
+    counter.reset(stream);
 
     auto constexpr block_size = 64;
 
@@ -1515,7 +1515,7 @@ class open_addressing_impl {
       <<<grid_size, block_size, 0, stream.get()>>>(
         first, n, output_probe, output_match, counter.data(), container_ref);
 
-    auto const num_retrieved = counter.load_to_host(stream.get());
+    auto const num_retrieved = counter.load_to_host(stream);
 
     return {output_probe + num_retrieved, output_match + num_retrieved};
   }

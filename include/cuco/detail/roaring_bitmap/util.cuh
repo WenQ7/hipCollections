@@ -247,31 +247,6 @@ struct roaring_bitmap_metadata<cuda::std::uint32_t> {
     valid      = true;
   }
 
-  [[nodiscard]] __host__ __device__ cuda::std::uint32_t implicit_container_offset(
-    cuda::std::byte const* bitmap, cuda::std::uint32_t index) const
-  {
-    // Portable bitmaps can omit the table when they have fewer than four containers.
-    auto offset = key_cards + static_cast<cuda::std::uint32_t>(num_containers) * 4;
-    for (cuda::std::uint32_t i = 0; i < index; ++i) {
-      auto const card = 1u + misaligned_load<cuda::std::uint16_t>(bitmap + key_cards + i * 4 + 2);
-      offset += encoded_container_size(bitmap, i, offset, card);
-    }
-    return offset;
-  }
-
- private:
-  [[nodiscard]] __host__ __device__ cuda::std::uint32_t encoded_container_size(
-    cuda::std::byte const* bitmap,
-    cuda::std::uint32_t index,
-    cuda::std::uint32_t offset,
-    cuda::std::uint32_t cardinality) const
-  {
-    if (has_run && check_bit(bitmap + run_container_bitmap, index)) {
-      auto const runs = misaligned_load<cuda::std::uint16_t>(bitmap + offset);
-      return 2u + 4u * runs;
-    }
-    return cardinality <= max_array_container_card ? cardinality * 2u : 8192u;
-  }
 };
 
 /**

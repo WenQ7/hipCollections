@@ -2298,7 +2298,7 @@ class open_addressing_ref_impl {
 
   [[nodiscard]] __device__ bool can_reuse_erased() const noexcept
   {
-    if constexpr (not allows_duplicates && detail::reuse_erased_slots<key_equal>) {
+    if constexpr (not allows_duplicates) {
       return !cuco::detail::bitwise_compare(this->erased_key_sentinel(),
                                            this->empty_key_sentinel());
     }

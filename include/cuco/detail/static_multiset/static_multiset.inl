@@ -75,7 +75,7 @@ auto with_selected_multiset_probes(InputIt first,
   using deleter_type   = custom_deleter<std::size_t, allocator_type>;
   auto alloc           = allocator_type{allocator};
   auto offsets         = std::unique_ptr<offset_type, deleter_type>{
-    alloc.allocate(size), deleter_type{static_cast<std::size_t>(size), alloc}};
+    alloc.allocate(size, stream), deleter_type{static_cast<std::size_t>(size), alloc, stream}};
   auto const start = thrust::counting_iterator<offset_type>{0};
   auto const end = thrust::copy_if(
     thrust::hip::par.on(stream.get()), start, start + size, stencil, offsets.get(), pred);
@@ -575,7 +575,7 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
       using divisor = detail::gfx938_bucket_divisor;
       auto const windows = static_cast<std::uint32_t>(extent / window_slots);
       auto const hashes = view.hash_function();
-      auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator()};
+      auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator(), stream};
       counter.reset(stream);
       auto launch = [&](auto group_width) {
         constexpr auto width = decltype(group_width)::value;
@@ -714,13 +714,13 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
                 bucket_size == 2) {
     auto const n = detail::distance(first, last);
     if (n == 0) { return {output_probe, output_match}; }
-    auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator()};
-    counter.reset(stream.get());
+    auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator(), stream};
+    counter.reset(stream);
     namespace kernel = detail::gfx938_multiset;
     auto const blocks = detail::grid_size(n, cg_size, kernel::queries_per_tile, kernel::block_size);
     kernel::retrieve<<<blocks, kernel::block_size, 0, stream.get()>>>(
       first, n, output_probe, output_match, counter.data(), this->ref(op::count));
-    auto const written = counter.load_to_host(stream.get());
+    auto const written = counter.load_to_host(stream);
     return {output_probe + written, output_match + written};
   }
 #endif

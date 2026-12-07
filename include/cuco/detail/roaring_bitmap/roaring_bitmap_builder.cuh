@@ -2,12 +2,13 @@
 
 #pragma once
 
+#include <cuco/bucket_storage.cuh>
 #include <cuco/detail/roaring_bitmap/util.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/detail/utils.hpp>
 
 #include <thrust/copy.h>
-#include <thrust/device_vector.h>
+#include <thrust/device_ptr.h>
 #include <thrust/for_each.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/scan.h>
@@ -16,7 +17,6 @@
 #include <thrust/unique.h>
 
 #include <cstdint>
-#include <memory>
 
 namespace cuco::experimental::detail {
 
@@ -83,8 +83,7 @@ static CUCO_KERNEL void write_roaring_containers(std::uint32_t const* keys,
 template <class Allocator>
 class roaring_bitmap_builder {
   template <class T>
-  using vector_type =
-    thrust::device_vector<T, typename std::allocator_traits<Allocator>::template rebind_alloc<T>>;
+  using buffer_type = cuco::bucket_storage<T, 1, cuco::extent<std::size_t>, Allocator>;
 
   static constexpr std::uint32_t buckets = 1u << 16;
 
@@ -95,13 +94,13 @@ class roaring_bitmap_builder {
   roaring_bitmap_builder(
     InputIt first, InputIt last, roaring_input_order order, Allocator const& alloc,
     cuda::stream_ref stream)
-    : keys_{checked_size(first, last), alloc},
-      bounds_{keys_.empty() ? 0u : buckets + 1, alloc},
-      ranks_{keys_.empty() ? 0u : buckets + 1, alloc},
-      offsets_{keys_.empty() ? 0u : buckets + 1, alloc},
-      active_{keys_.empty() ? 0u : buckets, alloc}
+    : keys_{checked_size(first, last), alloc, stream},
+      bounds_{keys_.capacity() == 0 ? 0u : buckets + 1, alloc, stream},
+      ranks_{keys_.capacity() == 0 ? 0u : buckets + 1, alloc, stream},
+      offsets_{keys_.capacity() == 0 ? 0u : buckets + 1, alloc, stream},
+      active_{keys_.capacity() == 0 ? 0u : buckets, alloc, stream}
   {
-    if (keys_.empty()) {
+    if (keys_.capacity() == 0) {
       metadata_.size_bytes        = 8;
       metadata_.key_cards         = 8;
       metadata_.container_offsets = 8;
@@ -110,31 +109,33 @@ class roaring_bitmap_builder {
     }
 
     auto policy = thrust::hip::par.on(stream.get());
-    thrust::copy(policy, first, last, keys_.begin());
+    auto const keys_begin = thrust::device_pointer_cast(keys_.data());
+    auto const keys_end = keys_begin + keys_.capacity();
+    thrust::copy(policy, first, last, keys_begin);
     if (order == roaring_input_order::unsorted) {
-      thrust::sort(policy, keys_.begin(), keys_.end());
+      thrust::sort(policy, keys_begin, keys_end);
     }
     auto const last_unique = order == roaring_input_order::sorted_unique
-                               ? keys_.end()
-                               : thrust::unique(policy, keys_.begin(), keys_.end());
-    auto const count = static_cast<std::uint64_t>(last_unique - keys_.begin());
-    auto const* keys = thrust::raw_pointer_cast(keys_.data());
-    auto* bounds     = thrust::raw_pointer_cast(bounds_.data());
-    auto* ranks      = thrust::raw_pointer_cast(ranks_.data());
-    auto* offsets    = thrust::raw_pointer_cast(offsets_.data());
-    auto* active     = thrust::raw_pointer_cast(active_.data());
+                               ? keys_end
+                               : thrust::unique(policy, keys_begin, keys_end);
+    auto const count = static_cast<std::uint64_t>(last_unique - keys_begin);
+    auto const* keys = keys_.data();
+    auto* bounds     = bounds_.data();
+    auto* ranks      = ranks_.data();
+    auto* offsets    = offsets_.data();
+    auto* active     = active_.data();
 
     auto const zero = thrust::counting_iterator<std::uint32_t>{0};
     thrust::for_each_n(policy, zero, buckets + 1, [=] __device__(std::uint32_t i) {
       bounds[i] = lower_index(keys, 0, count, static_cast<std::uint64_t>(i) << 16);
     });
-    thrust::for_each_n(policy, zero, buckets, [=] __device__(std::uint32_t i) {
-      auto const size = bounds[i + 1] - bounds[i];
+    thrust::for_each_n(policy, zero, buckets + 1, [=] __device__(std::uint32_t i) {
+      auto const size = i < buckets ? bounds[i + 1] - bounds[i] : 0;
       ranks[i] = size != 0;
       offsets[i] = size > metadata_type::max_array_container_card ? 8192u : size * 2u;
     });
-    thrust::exclusive_scan(policy, ranks_.begin(), ranks_.end(), ranks_.begin());
-    thrust::exclusive_scan(policy, offsets_.begin(), offsets_.end(), offsets_.begin());
+    thrust::exclusive_scan(policy, ranks, ranks + buckets + 1, ranks);
+    thrust::exclusive_scan(policy, offsets, offsets + buckets + 1, offsets);
     thrust::for_each_n(policy, zero, buckets, [=] __device__(std::uint32_t i) {
       if (bounds[i + 1] != bounds[i]) { active[ranks[i]] = i; }
     });
@@ -175,8 +176,8 @@ class roaring_bitmap_builder {
       return;
     }
     write_roaring_containers<<<count, 128, 0, stream.get()>>>(
-      thrust::raw_pointer_cast(keys_.data()), thrust::raw_pointer_cast(bounds_.data()),
-      thrust::raw_pointer_cast(active_.data()), thrust::raw_pointer_cast(offsets_.data()),
+      keys_.data(), bounds_.data(),
+      active_.data(), offsets_.data(),
       count, data);
     CUCO_CUDA_TRY(cudaGetLastError());
     stream.wait();
@@ -194,11 +195,11 @@ class roaring_bitmap_builder {
     return size;
   }
 
-  vector_type<std::uint32_t> keys_;
-  vector_type<std::uint64_t> bounds_;
-  vector_type<std::uint32_t> ranks_;
-  vector_type<std::uint32_t> offsets_;
-  vector_type<std::uint32_t> active_;
+  buffer_type<std::uint32_t> keys_;
+  buffer_type<std::uint64_t> bounds_;
+  buffer_type<std::uint32_t> ranks_;
+  buffer_type<std::uint32_t> offsets_;
+  buffer_type<std::uint32_t> active_;
   metadata_type metadata_;
 };
 

@@ -40,10 +40,10 @@ struct capped_allocator : cuco::cuda_allocator<T> {
   {
   }
 
-  T* allocate(std::size_t count)
+  T* allocate(std::size_t count, cuda::stream_ref stream)
   {
     if (count > limit) { throw std::bad_alloc{}; }
-    return cuco::cuda_allocator<T>::allocate(count);
+    return cuco::cuda_allocator<T>::allocate(count, stream);
   }
 };
 }  // namespace

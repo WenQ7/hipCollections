@@ -280,12 +280,14 @@ class roaring_bitmap_storage<cuda::std::uint32_t, Allocator> {
 
   ~roaring_bitmap_storage() = default;
 
-  roaring_bitmap_storage(typename ref_type::metadata_type const& metadata, Allocator const& alloc)
+  roaring_bitmap_storage(typename ref_type::metadata_type const& metadata,
+                         Allocator const& alloc,
+                         cuda::stream_ref stream)
     : allocator_{alloc},
       metadata_{metadata},
-      data_{allocator_.allocate(metadata_.size_bytes),
-            cuco::detail::custom_deleter<cuda::std::size_t, allocator_type>{metadata_.size_bytes,
-                                                                            allocator_}},
+      data_{allocator_.allocate(metadata_.size_bytes, stream),
+            cuco::detail::custom_deleter<cuda::std::size_t, allocator_type>{
+              metadata_.size_bytes, allocator_, stream}},
       ref_{data_.get(), metadata_}
   {
   }
