@@ -153,22 +153,24 @@ include(cmake/thirdparty/get_cccl.cmake)
 # - cuco target   ---------------------------------------------------------------------------------
 add_library(cuco INTERFACE)
 add_library(cuco::cuco ALIAS cuco)
-# Select these host-side dispatch paths only for a single-architecture gfx938 build.
-if(CMAKE_HIP_ARCHITECTURES STREQUAL "gfx938")
-  target_compile_definitions(cuco INTERFACE CUCO_GFX938_GRID_LIMIT=1
-                                            CUCO_GFX938_HLL_TUNING=1
-                                            CUCO_GFX938_RETRIEVE_ALL=1
-                                            CUCO_GFX938_VECTOR_INIT=1
-                                            CUCO_GFX938_PAIRED_FIND=1
-                                            CUCO_GFX938_PAIRED_CONTAINS=1
-                                            CUCO_GFX938_PAIRED_COUNT=1
-                                            CUCO_GFX938_BLOOM_COVERAGE=1
-                                            CUCO_GFX938_BLOOM_QUERY_GEOMETRY=1
-                                            CUCO_GFX938_BLOOM_SAMPLE_ADD=1
-                                            CUCO_GFX938_ROARING_DIRECTORY=1
-                                            CUCO_GFX938_MULTIMAP_INSERT=1
-                                            CUCO_GFX938_MULTISET_RETRIEVE=1)
-endif()
+# Evaluate the architecture on the consuming target, including after installation.
+set(cuco_gfx938_definitions
+    CUCO_GFX938_GRID_LIMIT=1
+    CUCO_GFX938_HLL_TUNING=1
+    CUCO_GFX938_RETRIEVE_ALL=1
+    CUCO_GFX938_VECTOR_INIT=1
+    CUCO_GFX938_PAIRED_FIND=1
+    CUCO_GFX938_PAIRED_CONTAINS=1
+    CUCO_GFX938_PAIRED_COUNT=1
+    CUCO_GFX938_BLOOM_COVERAGE=1
+    CUCO_GFX938_BLOOM_QUERY_GEOMETRY=1
+    CUCO_GFX938_BLOOM_SAMPLE_ADD=1
+    CUCO_GFX938_ROARING_DIRECTORY=1
+    CUCO_GFX938_MULTIMAP_INSERT=1
+    CUCO_GFX938_MULTISET_RETRIEVE=1
+)
+target_compile_definitions(cuco INTERFACE
+    "$<$<STREQUAL:$<TARGET_PROPERTY:HIP_ARCHITECTURES>,gfx938>:${cuco_gfx938_definitions}>")
 target_include_directories(cuco INTERFACE
     INTERFACE   $<BUILD_INTERFACE:${CUCO_SOURCE_DIR}/include>
                 $<INSTALL_INTERFACE:include>)

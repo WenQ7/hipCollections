@@ -23,11 +23,14 @@
 #include <cuda/std/iterator>
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
+#include <thrust/iterator/constant_iterator.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/discard_iterator.h>
 #include <thrust/sort.h>
 
 #include <catch2/catch_template_test_macros.hpp>
-#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
 #include <catch2/catch_test_macros.hpp>
+#if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
 #include <thrust/host_vector.h>
 
 #include <algorithm>
@@ -85,6 +88,37 @@ TEST_CASE("gfx938 multimap retrieves duplicate values across buckets and a parti
   REQUIRE(actual == expected);
 }
 #endif
+
+TEST_CASE("Static multimap terminates read probes at full capacity")
+{
+  using pair_type = cuco::pair<std::int32_t, std::int32_t>;
+  cuco::static_multimap<std::int32_t, std::int32_t> map{
+    64, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{-1}};
+  auto const capacity = map.capacity();
+  auto const ids = thrust::counting_iterator<std::int32_t>{0};
+  auto const pairs = thrust::make_transform_iterator(
+    ids, [] __device__(std::int32_t id) { return pair_type{7, id}; });
+  map.insert(pairs, pairs + capacity);
+  REQUIRE(map.size() == capacity);
+
+  auto const present = thrust::constant_iterator<std::int32_t>{7};
+  auto const missing = thrust::constant_iterator<std::int32_t>{8};
+  CHECK(map.count(present, present + 1) == capacity);
+  CHECK(map.count(missing, missing + 1) == 0);
+  thrust::device_vector<int> found(1);
+  map.contains(missing, missing + 1, found.begin());
+  CHECK(static_cast<int>(found.front()) == 0);
+
+  pair_type const guard{-2, -3};
+  thrust::device_vector<pair_type> values(capacity + 2, guard);
+  auto const begin = values.begin() + 1;
+  auto const discard = thrust::make_discard_iterator();
+  CHECK(map.retrieve(missing, missing + 1, discard, begin).second == begin);
+  CHECK(map.retrieve(present, present + 1, discard, begin).second - begin ==
+        static_cast<std::ptrdiff_t>(capacity));
+  CHECK(static_cast<pair_type>(values.front()) == guard);
+  CHECK(static_cast<pair_type>(values.back()) == guard);
+}
 
 struct custom_key_eq {
   template <typename T>

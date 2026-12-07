@@ -877,6 +877,30 @@ class open_addressing_impl {
     return this->count<is_outer>(first, last, container_ref, stream);
   }
 
+  /** @brief Counts matches for the probes selected by a stencil. */
+  template <typename InputIt, typename StencilIt, typename Predicate, typename Ref>
+  [[nodiscard]] size_type count_if(InputIt first,
+                                   InputIt last,
+                                   StencilIt stencil,
+                                   Predicate pred,
+                                   Ref container_ref,
+                                   cuda::stream_ref stream) const
+  {
+    auto const n = cuco::detail::distance(first, last);
+    if (n == 0) { return 0; }
+
+    auto counter =
+      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator()};
+    counter.reset(stream);
+    constexpr auto block_size = 256;
+    auto const blocks = cuco::detail::grid_stride_launch_limit(
+      cuco::detail::grid_size(n, cg_size, 1, block_size), block_size);
+    detail::open_addressing_ns::count<false, cg_size, block_size>
+      <<<cuco::detail::bulk_grid_limit_gfx938(blocks), block_size, 0, stream.get()>>>(
+        first, n, counter.data(), container_ref, stencil, pred);
+    return counter.load_to_host(stream);
+  }
+
   /**
    * @brief Counts the occurrences of keys in `[first, last)` contained in the container
    *
@@ -1387,7 +1411,7 @@ class open_addressing_impl {
 
     detail::open_addressing_ns::count<IsOuter, cg_size, block_size>
       <<<grid_size, block_size, 0, stream.get()>>>(
-        first, num_keys, counter.data(), container_ref);
+        first, num_keys, counter.data(), container_ref, nullptr, cuda::std::identity{});
 
     return counter.load_to_host(stream);
   }

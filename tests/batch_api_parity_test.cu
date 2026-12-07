@@ -57,6 +57,15 @@ struct bloom_predicate_result {
   friend __host__ __device__ bool operator&&(bloom_predicate_result, bool) { return true; }
 };
 
+struct stencil_result {
+  bool value;
+  __host__ __device__ operator bool() const { return value; }
+  friend __host__ __device__ bool operator&&(bool lhs, stencil_result rhs)
+  {
+    return lhs && static_cast<bool>(rhs);
+  }
+};
+
 template <class T>
 struct counting_allocator : cuco::cuda_allocator<T> {
   std::size_t* allocations;
@@ -220,6 +229,47 @@ TEST_CASE("Multiset count and retrieve can filter the probes through a stencil")
   std::sort(output.begin(), output.end());
   CHECK((std::vector<int>(output.begin(), output.end()) == std::vector<int>{2, 2, 4, 4, 4}));
   CHECK(set.count_if(keys.begin(), keys.begin(), mask.begin(), even{}) == 0);
+}
+
+TEST_CASE("Static set masked lookup does not evaluate the missing second stencil")
+{
+  using probe = cuco::linear_probing<4, same_bucket>;
+  cuco::static_set<int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                   cuda::std::equal_to<int>, probe>
+    set{128, cuco::empty_key<int>{-1}};
+  auto const keys = device_values({7});
+  set.insert(keys.begin(), keys.end());
+  // Each block pairs queries 64 apart. The only valid stencil entry is index zero.
+  thrust::device_vector<int> mask(65, -1), reads(1, 0);
+  thrust::device_vector<int> result(1, 0);
+  mask[0] = 1;
+  auto* const invalid_reads = thrust::raw_pointer_cast(reads.data());
+  set.contains_if(keys.begin(), keys.end(), mask.begin(), [invalid_reads] __device__(int value) {
+    if (value == -1) { atomicAdd(invalid_reads, 1); }
+    return stencil_result{value == 1};
+  }, result.begin());
+  CHECK(static_cast<int>(result.front()) == 1);
+  CHECK(static_cast<int>(reads.front()) == 0);
+}
+
+TEST_CASE("Multiset masked count uses only a counter allocation")
+{
+  using alloc = counting_allocator<int>;
+  using probe = cuco::linear_probing<4, same_bucket>;
+  using set_type = cuco::static_multiset<int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                                         cuda::std::equal_to<int>, probe, alloc>;
+  std::size_t allocations = 0;
+  set_type set{128, cuco::empty_key<int>{-1}, {}, {}, {}, {}, alloc{&allocations}};
+  auto const keys = device_values({1, 2, 2, 4, 4, 4});
+  set.insert(keys.begin(), keys.end());
+  auto const before = allocations;
+  auto const masked = thrust::constant_iterator<int>{1};
+  CHECK(set.count_if(keys.begin(), keys.end(), masked, even{}) == 0);
+  CHECK(allocations - before == 1);
+  auto const mask = device_values({1, 0, 1, 0, 1, 1});
+  CHECK(set.count_if(keys.begin(), keys.end(), mask.begin(), even{},
+                     cuda::std::equal_to<int>{}, same_bucket{}) == 5);
+  CHECK(allocations - before == 2);
 }
 
 TEST_CASE("Static map and set check for existing keys before reusing an erased slot")

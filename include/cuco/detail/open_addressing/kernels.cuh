@@ -423,8 +423,8 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_paired_if_n(
     auto const j = i + tiles_per_block;
     bool first_found = false;
     bool second_found = false;
-    bool const probe_first = pred(*(stencil + i));
-    bool const probe_second = j < n && pred(*(stencil + j));
+    bool const probe_first = static_cast<bool>(pred(*(stencil + i)));
+    bool const probe_second = j < n && static_cast<bool>(pred(*(stencil + j)));
     if (probe_first && probe_second) {
       probe_key const a = *(first + i);
       probe_key const b = *(first + j);
@@ -805,11 +805,20 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void insert_and_find(InputIt first,
  * @param count Number of matches
  * @param ref Non-owning container device ref used to access the slot storage
  */
-template <bool IsOuter, int CGSize, int BlockSize, typename InputIt, typename AtomicT, typename Ref>
+template <bool IsOuter,
+          int CGSize,
+          int BlockSize,
+          typename InputIt,
+          typename AtomicT,
+          typename Ref,
+          typename StencilIt,
+          typename Predicate>
 CUCO_KERNEL __launch_bounds__(BlockSize) void count(InputIt first,
                                                     cuco::detail::index_type n,
                                                     AtomicT* count,
-                                                    Ref ref)
+                                                    Ref ref,
+                                                    StencilIt stencil,
+                                                    Predicate pred)
 {
   using size_type = typename Ref::size_type;
 
@@ -820,9 +829,20 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void count(InputIt first,
   size_type thread_count = 0;
 
   auto const loop_stride = cuco::detail::grid_stride() / CGSize;
-  auto idx               = cuco::detail::global_thread_id() / CGSize;
+  [[maybe_unused]] auto const tile =
+    cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(
+      cooperative_groups::this_thread_block());
 
-  while (idx < n) {
+  for (auto idx = cuco::detail::global_thread_id() / CGSize; idx < n; idx += loop_stride) {
+    if constexpr (!cuda::std::is_same_v<StencilIt, cuda::std::nullptr_t>) {
+      if constexpr (CGSize == 1) {
+        if (!static_cast<bool>(pred(*(stencil + idx)))) { continue; }
+      } else {
+        // Every lane must agree before entering the collective probe.
+        auto const selected = tile.thread_rank() == 0 && static_cast<bool>(pred(*(stencil + idx)));
+        if (tile.shfl(static_cast<unsigned>(selected), 0) == 0) { continue; }
+      }
+    }
     typename cuda::std::iterator_traits<InputIt>::value_type const key = *(first + idx);
     if constexpr (CGSize == 1) {
       if constexpr (IsOuter) {
@@ -831,9 +851,6 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void count(InputIt first,
         thread_count += ref.count(key);
       }
     } else {
-      auto const tile =
-        cooperative_groups::tiled_partition<CGSize, cooperative_groups::thread_block>(
-          cooperative_groups::this_thread_block());
       if constexpr (IsOuter) {
         auto temp_count = ref.count(tile, key);
         if (tile.all(temp_count == 0) and tile.thread_rank() == 0) { ++temp_count; }
@@ -842,7 +859,6 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void count(InputIt first,
         thread_count += ref.count(tile, key);
       }
     }
-    idx += loop_stride;
   }
 
   auto const block_count = BlockReduce(temp_storage).Sum(thread_count);

@@ -96,10 +96,7 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
   Predicate const& pred,
   cuda::stream_ref stream) const
 {
-  return detail::with_selected_multiset_probes(
-    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
-      return this->count(begin, end, stream);
-    });
+  return impl_->count_if(first, last, stencil, pred, this->ref(op::count), stream);
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
@@ -115,10 +112,9 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
   ProbeHash const& probe_hash,
   cuda::stream_ref stream) const
 {
-  return detail::with_selected_multiset_probes(
-    first, last, stencil, pred, impl_->allocator(), stream, [&](auto begin, auto end) {
-      return this->count(begin, end, probe_equal, probe_hash, stream);
-    });
+  auto const probe_ref =
+    this->ref(op::count).rebind_key_eq(probe_equal).rebind_hash_function(probe_hash);
+  return impl_->count_if(first, last, stencil, pred, probe_ref, stream);
 }
 
 template <class Key, class Extent, cuda::thread_scope Scope, class KeyEqual,
