@@ -41,6 +41,15 @@ In order to build some standalone tests, please run the following from the root 
 
 `mkdir build && cd build && cmake .. && cmake --build .`
 
+## Experimental single-table dynamic map
+
+Include `<cuco/experimental/dynamic_map.cuh>` and instantiate
+`cuco::experimental::dynamic_map<Key, T>` to opt into a single backing table.
+Use `reserve(n)` before bulk insertion to provision for `n` live keys at up to
+50% load. An automatic growth rehash moves the live entries, synchronizes the
+supplied stream, and temporarily holds both the old and new allocations.
+The existing `cuco::dynamic_map<Key, T>` uses multiple submaps.
+
 # Current Limitations
 - No support for Windows.
 - No support for CUDA backend of HIP has been added yet.
