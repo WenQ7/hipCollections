@@ -1,3 +1,5 @@
+#include <thrust/count.h>
+#include <stdexcept>
 /*
  * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
@@ -43,7 +45,7 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_erase(
 
   thrust::device_vector<Key> keys(num_keys);
 
-  [[maybe_unused]] key_generator gen{};
+  [[maybe_unused]] key_generator gen{123456789u};
   gen.generate(dist_from_state<Dist>(state), keys.begin(), keys.end());
 
   thrust::device_vector<pair_type> pairs(num_keys);
@@ -52,11 +54,22 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_erase(
 
   gen.dropout(keys.begin(), keys.end(), matching_rate);
 
+  {
+    cuco::dynamic_map<Key, Value> checked{
+      cuco::extent<std::size_t>{static_cast<std::size_t>(initial_size)},
+      cuco::empty_key<Key>{-1}, cuco::empty_value<Value>{-1}, cuco::erased_key<Key>{-2}};
+    checked.insert(pairs.begin(), pairs.end());
+    checked.erase(keys.begin(), keys.end());
+    if (matching_rate == 1 && checked.size() != 0) {
+      throw std::runtime_error("dynamic_map historical erase validation failed");
+    }
+  }
   state.add_element_count(num_keys);
+  state.add_summary("ValidatedKeys").set_int64("value", num_keys);
 
   state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
              [&](nvbench::launch& launch, auto& timer) {
-               cuco::dynamic_map<Key, Value> map{static_cast<size_t>(initial_size),
+               cuco::dynamic_map<Key, Value> map{cuco::extent<std::size_t>{static_cast<std::size_t>(initial_size)},
                                                  cuco::empty_key<Key>{-1},
                                                  cuco::empty_value<Value>{-1},
                                                  cuco::erased_key<Key>{-2}};

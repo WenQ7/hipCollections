@@ -1,3 +1,5 @@
+#include <thrust/count.h>
+#include <stdexcept>
 /*
  * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
@@ -45,7 +47,7 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_insert(
 
   thrust::device_vector<Key> keys(num_keys);
 
-  [[maybe_unused]] key_generator gen{};
+  [[maybe_unused]] key_generator gen{123456789u};
   gen.generate(dist_from_state<Dist>(state), keys.begin(), keys.end());
 
   thrust::device_vector<pair_type> pairs(num_keys);
@@ -53,12 +55,24 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_insert(
     return pair_type(key, {});
   });
 
+  {
+    cuco::dynamic_map<Key, Value> checked{
+      cuco::extent<std::size_t>{static_cast<std::size_t>(initial_size)},
+      cuco::empty_key<Key>{-1}, cuco::empty_value<Value>{-1}, cuco::erased_key<Key>{-2}};
+    for (int64_t i = 0; i < num_keys; i += batch_size) {
+      checked.insert(pairs.begin() + i, pairs.begin() + i + batch_size);
+    }
+    if (checked.size() != static_cast<std::size_t>(num_keys)) {
+      throw std::runtime_error("dynamic_map historical insert validation failed");
+    }
+  }
   state.add_element_count(num_keys);
+  state.add_summary("ValidatedKeys").set_int64("value", num_keys);
 
   state.exec(
     nvbench::exec_tag::sync | nvbench::exec_tag::timer, [&](nvbench::launch& launch, auto& timer) {
       cuco::dynamic_map<Key, Value> map{
-        static_cast<size_t>(initial_size), cuco::empty_key<Key>{-1}, cuco::empty_value<Value>{-1}};
+        cuco::extent<std::size_t>{static_cast<std::size_t>(initial_size)}, cuco::empty_key<Key>{-1}, cuco::empty_value<Value>{-1}};
 
       timer.start();
       for (int64_t i = 0; i < num_keys; i += batch_size) {

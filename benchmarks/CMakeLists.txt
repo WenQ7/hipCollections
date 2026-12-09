@@ -105,31 +105,24 @@ ConfigureBench(STATIC_MULTIMAP_BENCH
 
 ###################################################################################################
 # - dynamic_map benchmarks ------------------------------------------------------------------------
-# ConfigureBench(DYNAMIC_MAP_BENCH
-#   dynamic_map/insert_bench.cu
-#   dynamic_map/find_bench.cu
-#   dynamic_map/contains_bench.cu
-#   dynamic_map/erase_bench.cu
-#   dynamic_map/retrieve_all_bench.cu)
-
-###################################################################################################
-# - dynamic_map benchmarks ------------------------------------------------------------------------
-# ConfigureBench(DYNAMIC_MAP_BENCH
-#  dynamic_map/insert_bench.cu
-#  dynamic_map/find_bench.cu
-#  dynamic_map/contains_bench.cu
-#  dynamic_map/erase_bench.cu)
+ConfigureBench(DYNAMIC_MAP_BENCH
+  dynamic_map/insert_bench.cu
+  dynamic_map/find_bench.cu
+  dynamic_map/contains_bench.cu
+  dynamic_map/erase_bench.cu
+  dynamic_map/retrieve_all_bench.cu)
+ConfigureBench(DYNAMIC_MAP_API_BENCH dynamic_map/bulk_api_bench.cu)
 
 # ###################################################################################################
 # - hash function benchmarks ----------------------------------------------------------------------
 ConfigureBench(HASH_FUNCTION_BENCH
   hash_function/hash_function_bench.cu)
+ConfigureBench(TABLE_HIST_HASH_BENCH hash_function/hash_function_bench.cu)
+target_compile_definitions(TABLE_HIST_HASH_BENCH PRIVATE CUCO_BENCH_HASH_REPEATS=100)
 
 ###################################################################################################
 # - hyperloglog benchmarks -----------------------------------------------------------
-# The full benchmark target is not enabled in the HIP build.
-# ConfigureBench(HYPERLOGLOG_BENCH
-#   hyperloglog/hyperloglog_bench.cu)
+ConfigureBench(HYPERLOGLOG_BENCH hyperloglog/hyperloglog_bench.cu)
 
 ###################################################################################################
 # - bloom_filter benchmarks -----------------------------------------------------------------------

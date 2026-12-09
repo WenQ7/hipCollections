@@ -27,7 +27,10 @@
 #include <cstdint>
 #include <type_traits>
 
-// repeat hash computation n times
+#ifndef CUCO_BENCH_HASH_REPEATS
+#define CUCO_BENCH_HASH_REPEATS 1
+#endif
+constexpr auto hash_repeats = CUCO_BENCH_HASH_REPEATS;
 
 template <int32_t Words>
 struct large_key {
@@ -78,7 +81,9 @@ __global__ void hash_bench_kernel(Hasher hash,
 
   while (idx < n) {
     typename Hasher::argument_type key(idx);
-    hash_result_aggregate(agg, hash(key));
+    for (int i = 0; i < hash_repeats; ++i) {
+      hash_result_aggregate(agg, hash(key));
+    }
     idx += loop_stride;
   }
 
@@ -117,7 +122,9 @@ __global__ void string_hash_bench_kernel(
 
   while (idx < n) {
     auto const key = thrust::raw_reference_cast(*(in + idx));
-    hash_result_aggregate(agg, hash.compute_hash(key.data(), key.size()));
+    for (int i = 0; i < hash_repeats; ++i) {
+      hash_result_aggregate(agg, hash.compute_hash(key.data(), key.size()));
+    }
     idx += loop_stride;
   }
 

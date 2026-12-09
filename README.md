@@ -41,6 +41,17 @@ In order to build some standalone tests, please run the following from the root 
 
 `mkdir build && cd build && cmake .. && cmake --build .`
 
+## 33-case performance comparison
+
+Build the NVBench targets for the HCU architecture in use, then run the workload
+manifest. The runner writes raw NVBench results and a CSV with GPU times and throughput.
+
+```bash
+cmake -S . -B build -DBUILD_BENCHMARKS=ON -DCMAKE_HIP_ARCHITECTURES=gfx938
+cmake --build build --parallel
+python3 benchmarks/run_perf33.py build --output perf33-results --rounds 2
+```
+
 ## Experimental single-table dynamic map
 
 Include `<cuco/experimental/dynamic_map.cuh>` and instantiate

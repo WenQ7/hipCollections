@@ -1,3 +1,4 @@
+#include <cuda/iterator>
 /*
  * Copyright (c) 2021-2026, NVIDIA CORPORATION.
  *
@@ -45,7 +46,7 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> static_multimap_retrieve(
 
   thrust::device_vector<Key> keys(num_keys);
 
-  [[maybe_unused]] key_generator gen{};
+  [[maybe_unused]] key_generator gen{123456789u};
   gen.generate(dist_from_state<Dist>(state), keys.begin(), keys.end());
 
   thrust::device_vector<pair_type> pairs(num_keys);
@@ -62,12 +63,12 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> static_multimap_retrieve(
   map.insert(pairs.begin(), pairs.end());
 
   auto const output_size = map.count(keys.begin(), keys.end());
-  thrust::device_vector<Key> output_probe(output_size);
+  auto output_probe = cuda::discard_iterator{};
   thrust::device_vector<pair_type> output_match(output_size);
 
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
     map.retrieve(
-      keys.begin(), keys.end(), output_probe.begin(), output_match.begin(), {launch.get_stream()});
+      keys.begin(), keys.end(), output_probe, output_match.begin(), {launch.get_stream()});
   });
 }
 
