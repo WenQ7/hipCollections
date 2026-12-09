@@ -34,11 +34,24 @@ __device__ inline bool claim_window(Tile tile,
   auto const second_group = (first_group + 1) & 7u;
   auto* first = reinterpret_cast<std::uint64_t*>(slots + std::size_t{bucket} * 16 + first_group * 2);
   auto* second = reinterpret_cast<std::uint64_t*>(slots + std::size_t{bucket} * 16 + second_group * 2);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__clang__) && __clang_major__ >= 22
+  auto first_head  = atomic_slot{first[0]}.load(cuda::memory_order_relaxed);
+  auto first_tail  = atomic_slot{first[1]}.load(cuda::memory_order_relaxed);
+  auto second_head = atomic_slot{second[0]}.load(cuda::memory_order_relaxed);
+  auto second_tail = atomic_slot{second[1]}.load(cuda::memory_order_relaxed);
+  // Keep all four loads live together so AICC can issue them before waiting.
+  asm volatile("" : "+v"(first_head), "+v"(first_tail), "+v"(second_head), "+v"(second_tail));
+  auto free = static_cast<unsigned>(first_head == empty) |
+              (static_cast<unsigned>(first_tail == empty) << 1) |
+              (static_cast<unsigned>(second_head == empty) << 2) |
+              (static_cast<unsigned>(second_tail == empty) << 3);
+#else
   auto const is_empty = [empty](std::uint64_t& slot) {
     return static_cast<unsigned>(atomic_slot{slot}.load(cuda::memory_order_relaxed) == empty);
   };
   auto free = is_empty(first[0]) | (is_empty(first[1]) << 1) | (is_empty(second[0]) << 2) |
               (is_empty(second[1]) << 3);
+#endif
   while (auto const available = tile.ballot(free != 0)) {
     auto const owner = static_cast<unsigned>(__ffs(static_cast<int>(available)) - 1);
     bool inserted = false;

@@ -35,6 +35,9 @@
 #if defined(CUCO_GFX938_MULTIMAP_INSERT) && CUCO_GFX938_MULTIMAP_INSERT
 #include <cuco/detail/static_multimap/gfx938_insert.cuh>
 #endif
+#if defined(CUCO_GFX938_MULTIMAP_RETRIEVE) && CUCO_GFX938_MULTIMAP_RETRIEVE
+#include <cuco/detail/static_multimap/gfx938_retrieve.cuh>
+#endif
 #include <cuco/detail/storage/counter_storage.cuh>
 #include <cuco/detail/utility/cuda.hpp>
 
@@ -598,6 +601,47 @@ static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stora
   OutputMatchIt output_match,
   cuda::stream_ref stream) const
 {
+#if defined(CUCO_GFX938_MULTIMAP_RETRIEVE) && CUCO_GFX938_MULTIMAP_RETRIEVE
+  using default_probe = cuco::double_hashing<8, cuco::default_hash_function<Key>>;
+  using probe_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                cuda::std::is_same_v<probe_type, Key> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                cuda::std::is_same_v<Storage, cuco::storage<2>>) {
+    auto const n = detail::distance(first, last);
+    if (n == 0) { return {output_probe, output_match}; }
+    auto const view = this->ref(op::retrieve);
+    auto const extent = static_cast<std::size_t>(view.bucket_extent());
+    auto const buckets = extent / 16;
+    auto const aligned = reinterpret_cast<std::uintptr_t>(view.storage_ref().data()) % 16 == 0;
+    if (n >= (1 << 16) && aligned && extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
+        view.empty_key_sentinel() == view.erased_key_sentinel()) {
+      constexpr int threads = 256;
+      constexpr int queries_per_block = 1024;
+      auto const blocks = (n - 1) / queries_per_block + 1;
+      using divisor = detail::gfx938_bucket_divisor;
+      auto const size = static_cast<std::uint32_t>(buckets);
+      auto const hashes = view.hash_function();
+      detail::counter_storage<size_type, Scope, Allocator> counter{impl_->allocator(), stream};
+      counter.reset(stream);
+      auto const launch = [&](auto queries, auto grid) {
+        detail::gfx938_multimap::retrieve<threads, decltype(queries)::value>
+          <<<grid, threads, 0, stream.get()>>>(
+            first, n, output_probe, output_match, counter.data(), view,
+            cuda::std::get<0>(hashes), cuda::std::get<1>(hashes), divisor{size}, divisor{size - 1});
+      };
+      if (blocks <= UINT32_MAX / threads) {
+        launch(cuda::std::integral_constant<int, queries_per_block>{}, blocks);
+      } else {
+        auto const grid = detail::grid_size(n, 8, detail::default_stride(), threads);
+        launch(cuda::std::integral_constant<int, 0>{}, detail::bulk_grid_limit_gfx938(grid));
+      }
+      auto const written = counter.load_to_host(stream);
+      return {output_probe + written, output_match + written};
+    }
+  }
+#endif
   return impl_->retrieve(first, last, output_probe, output_match, this->ref(op::retrieve), stream);
 }
 

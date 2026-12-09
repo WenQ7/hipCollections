@@ -406,6 +406,10 @@ TEST_CASE("Roaring64 lookup checks the inner bounds of the first and last bucket
     bitmap.contains(input.begin(), input.end(), output.begin());
     thrust::host_vector<bool> actual = output;
     REQUIRE(std::equal(actual.begin(), actual.end(), expected.begin(), expected.end()));
+    check_repeated_queries(bitmap,
+                           std::vector<uint64_t>(queries.begin(), queries.end()),
+                           std::vector<bool>(expected.begin(), expected.end()),
+                           (1 << 22) + 17);
   }
 }
 

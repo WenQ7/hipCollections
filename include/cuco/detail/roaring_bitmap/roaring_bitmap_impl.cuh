@@ -626,6 +626,10 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
   };
 
   struct two_range_layout {
+    cuda::std::uint64_t first_begin;
+    cuda::std::uint64_t last_begin;
+    cuda::std::uint32_t first_span;
+    cuda::std::uint32_t last_span;
     cuda::std::uint32_t first_size;
     cuda::std::uint32_t total_size;
   };
@@ -720,25 +724,26 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
   {
     auto const size = build_directory(entries);
     auto const first_size = storage_ref_.buckets()[0].second.metadata().num_containers;
-    return {static_cast<cuda::std::uint32_t>(first_size), size};
+    auto const& metadata = storage_ref_.metadata();
+    auto const first = metadata.first_bucket_containers;
+    auto const last = metadata.last_bucket_containers;
+    return {(static_cast<cuda::std::uint64_t>(metadata.first_bucket_key) << 16) | first.first,
+            (static_cast<cuda::std::uint64_t>(metadata.last_bucket_key) << 16) | last.first,
+            static_cast<cuda::std::uint32_t>(first.last - first.first),
+            static_cast<cuda::std::uint32_t>(last.last - last.first),
+            static_cast<cuda::std::uint32_t>(first_size),
+            size};
   }
 
   __device__ bool contains_two_range_directory(cuda::std::uint64_t value,
                                                directory_entry const* entries,
                                                two_range_layout layout) const
   {
-    auto const& metadata = storage_ref_.metadata();
-    auto const bucket = static_cast<cuda::std::uint32_t>(value >> 32);
-    auto const first_bucket = bucket == metadata.first_bucket_key;
-    if (!first_bucket && bucket != metadata.last_bucket_key) { return false; }
-
-    auto const range = first_bucket ? metadata.first_bucket_containers
-                                    : metadata.last_bucket_containers;
-    auto const key = static_cast<cuda::std::uint16_t>(value >> 16);
-    if (static_cast<cuda::std::uint32_t>(key - range.first) >
-        static_cast<cuda::std::uint32_t>(range.last - range.first)) {
-      return false;
-    }
+    auto const prefix = value >> 16;
+    auto const first_bucket =
+      layout.first_size != 0 && prefix - layout.first_begin <= layout.first_span;
+    if (!first_bucket && prefix - layout.last_begin > layout.last_span) { return false; }
+    auto const key = static_cast<cuda::std::uint16_t>(prefix);
 
     auto const* bucket_entries = entries + (first_bucket ? 0 : layout.first_size);
     auto const size = first_bucket ? layout.first_size : layout.total_size - layout.first_size;

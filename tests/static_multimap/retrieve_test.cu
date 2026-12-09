@@ -61,28 +61,36 @@ TEST_CASE("gfx938 multimap retrieves duplicate values across buckets and a parti
   for (int i = 0; i < 261; ++i) { rows[i] = pair_type{i % 3 == 0 ? -7 : 42, i}; }
   thrust::device_vector<pair_type> stored = rows;
   map.insert(stored.begin(), stored.end());
-  thrust::host_vector<std::int32_t> queries(137);
+  constexpr int num_queries = (1 << 16) + 1;
+  constexpr std::int32_t missing = 12345;
+  thrust::host_vector<std::int32_t> queries(num_queries, missing);
   std::vector<std::pair<int, int>> expected;
-  for (int i = 0; i < 137; ++i) {
-    int const key = (i % 3 == 0) ? 12345 : ((i % 3 == 1) ? 42 : -7);
+  for (int i = 0; i < num_queries; i += 64) {
+    int const key = (i / 64) % 2 == 0 ? 42 : -7;
     queries[i] = key;
     for (auto const& row : rows) {
       if (row.first == key) { expected.emplace_back(key, row.second); }
     }
   }
   thrust::device_vector<std::int32_t> probes = queries;
+  thrust::device_vector<std::int32_t> found_probes(expected.size());
   pair_type const guard{-5, -17};
   thrust::device_vector<pair_type> output(expected.size() + 2, guard);
   auto const begin = output.begin() + 1;
-  auto const end = map.retrieve(probes.begin(), probes.end(), thrust::make_discard_iterator(), begin).second;
-  REQUIRE(static_cast<std::size_t>(end - begin) == expected.size());
+  auto const ends = map.retrieve(probes.begin(), probes.end(), found_probes.begin(), begin);
+  REQUIRE(ends.first == found_probes.end());
+  REQUIRE(static_cast<std::size_t>(ends.second - begin) == expected.size());
   thrust::host_vector<pair_type> host = output;
+  thrust::host_vector<std::int32_t> host_probes = found_probes;
   REQUIRE(host.front() == guard);
   REQUIRE(host.back() == guard);
   std::vector<std::pair<int, int>> actual;
+  bool probes_match = true;
   for (std::size_t i = 1; i + 1 < host.size(); ++i) {
+    probes_match &= host_probes[i - 1] == host[i].first;
     actual.emplace_back(host[i].first, host[i].second);
   }
+  REQUIRE(probes_match);
   std::sort(expected.begin(), expected.end());
   std::sort(actual.begin(), actual.end());
   REQUIRE(actual == expected);
@@ -114,6 +122,9 @@ TEST_CASE("Static multimap terminates read probes at full capacity")
   auto const begin = values.begin() + 1;
   auto const discard = thrust::make_discard_iterator();
   CHECK(map.retrieve(missing, missing + 1, discard, begin).second == begin);
+#if defined(CUCO_GFX938_MULTIMAP_RETRIEVE) && CUCO_GFX938_MULTIMAP_RETRIEVE
+  CHECK(map.retrieve(missing, missing + (1 << 16) + 1, discard, begin).second == begin);
+#endif
   CHECK(map.retrieve(present, present + 1, discard, begin).second - begin ==
         static_cast<std::ptrdiff_t>(capacity));
   CHECK(static_cast<pair_type>(values.front()) == guard);

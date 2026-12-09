@@ -10,7 +10,7 @@
 #include <hip/hip_cooperative_groups.h>
 #include <cstdint>
 
-namespace cuco::detail::gfx938_multiset {
+namespace cuco::detail::wave64_multiset {
 
 // One wave handles several batches of queries. With exact integer equality every matched key
 // is the probe key, so the original probe's per-lane match count determines the output exactly.
@@ -35,28 +35,36 @@ CUCO_KERNEL __launch_bounds__(block_size) void retrieve(Input first,
   auto const lane = wave.thread_rank();
   auto const start = static_cast<cuco::detail::index_type>(blockIdx.x) * tiles * queries_per_tile;
 
-  for (auto batch = start; batch < start + tiles * queries_per_tile && batch < n; batch += tiles) {
-    auto const i = batch + lane / tile_size;
-    std::int32_t key{};
-    size_type count{};
+  std::int32_t keys[queries_per_tile]{};
+  size_type counts[queries_per_tile]{};
+  size_type lane_total{};
+#pragma unroll
+  for (int batch = 0; batch < queries_per_tile; ++batch) {
+    auto const i = start + batch * tiles + lane / tile_size;
     if (i < n) {
-      key = *(first + i);
-      count = ref.count(tile, key);
+      keys[batch] = *(first + i);
+      counts[batch] = ref.count(tile, keys[batch]);
+      lane_total += counts[batch];
     }
+  }
 
-    using scan_type = hipcub::WarpScan<size_type, block_size>;
-    __shared__ typename scan_type::TempStorage scratch;
-    size_type prefix, total;
-    scan_type{scratch}.InclusiveSum(count, prefix, total);
-    if (total == 0) { continue; }
-    size_type start_offset{};
-    if (lane == 0) { start_offset = counter->fetch_add(total, cuda::memory_order_relaxed); }
-    auto const offset = wave.shfl(start_offset, 0) + (prefix - count);
-    for (size_type j = 0; j < count; ++j) {
-      *(probes + offset + j) = key;
-      *(matches + offset + j) = key;
+  // Output ordering is unspecified. Reserve a single output range for all batches in the wave.
+  using scan_type = hipcub::WarpScan<size_type, block_size>;
+  __shared__ typename scan_type::TempStorage scratch;
+  size_type prefix, total;
+  scan_type{scratch}.InclusiveSum(lane_total, prefix, total);
+  if (total == 0) { return; }
+  size_type start_offset{};
+  if (lane == 0) { start_offset = counter->fetch_add(total, cuda::memory_order_relaxed); }
+  auto offset = wave.shfl(start_offset, 0) + (prefix - lane_total);
+#pragma unroll
+  for (int batch = 0; batch < queries_per_tile; ++batch) {
+    for (size_type j = 0; j < counts[batch]; ++j) {
+      *(probes + offset + j) = keys[batch];
+      *(matches + offset + j) = keys[batch];
     }
+    offset += counts[batch];
   }
 }
 
-}  // namespace cuco::detail::gfx938_multiset
+}  // namespace cuco::detail::wave64_multiset

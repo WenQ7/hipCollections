@@ -49,8 +49,7 @@
 template <class Container>
 void test_multiplicity(Container& container, std::size_t num_keys, std::size_t multiplicity)
 {
-  using key_type                = typename Container::key_type;
-  //auto const empty_key_sentinel = container.empty_key_sentinel();
+  using key_type = typename Container::key_type;
 
   container.clear();
 
@@ -59,8 +58,9 @@ void test_multiplicity(Container& container, std::size_t num_keys, std::size_t m
   auto const num_actual_keys = num_unique_keys * multiplicity;
   REQUIRE(num_actual_keys <= num_keys);
 
-  thrust::device_vector<key_type> probed_keys(num_actual_keys);
-  thrust::device_vector<key_type> matched_keys(num_actual_keys);
+  auto const num_matches = num_actual_keys * multiplicity;
+  thrust::device_vector<key_type> probed_keys(num_matches);
+  thrust::device_vector<key_type> matched_keys(num_matches);
 
   auto const keys_begin = cuda::make_transform_iterator(
     cuda::counting_iterator<key_type>(0),
@@ -71,17 +71,22 @@ void test_multiplicity(Container& container, std::size_t num_keys, std::size_t m
   container.insert(keys_begin, keys_begin + num_actual_keys);
   REQUIRE(container.size() == num_actual_keys);
 
-  SECTION("All inserted keys should be contained.")
-  {
-    auto const [probed_end, matched_end] = container.retrieve(
-      keys_begin, keys_begin + num_actual_keys, probed_keys.begin(), matched_keys.begin());
-    thrust::sort(probed_keys.begin(), probed_end);
-    thrust::sort(matched_keys.begin(), matched_end);
-    REQUIRE(cuco::test::equal(
-      probed_keys.begin(), probed_keys.end(), keys_begin, cuda::std::equal_to<key_type>{}));
-    REQUIRE(cuco::test::equal(
-      matched_keys.begin(), matched_keys.end(), keys_begin, cuda::std::equal_to<key_type>{}));
-  }
+  auto const [probed_end, matched_end] = container.retrieve(
+    keys_begin, keys_begin + num_actual_keys, probed_keys.begin(), matched_keys.begin());
+  REQUIRE(probed_end == probed_keys.end());
+  REQUIRE(matched_end == matched_keys.end());
+  thrust::sort(probed_keys.begin(), probed_end);
+  thrust::sort(matched_keys.begin(), matched_end);
+  auto const expected_begin = cuda::make_transform_iterator(
+    cuda::counting_iterator<key_type>(0),
+    cuda::proclaim_return_type<key_type>(
+      [matches_per_key = multiplicity * multiplicity] __device__(auto const& i) {
+        return static_cast<key_type>(i / matches_per_key);
+      }));
+  REQUIRE(cuco::test::equal(
+    probed_keys.begin(), probed_end, expected_begin, cuda::std::equal_to<key_type>{}));
+  REQUIRE(cuco::test::equal(
+    matched_keys.begin(), matched_end, expected_begin, cuda::std::equal_to<key_type>{}));
 }
 
 template <class Container>

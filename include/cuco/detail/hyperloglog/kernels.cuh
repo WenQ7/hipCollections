@@ -254,8 +254,10 @@ CUCO_KERNEL __launch_bounds__(MaxThreads) void add_shmem_vectorized(typename Ref
   while (idx < n / VectorSize) {
     vec = *reinterpret_cast<vector_type*>(
       __builtin_assume_aligned(first + idx * VectorSize, sizeof(vector_type)));
-    for (auto const& i : vec) {
-      local_ref.add_shared(i);
+    // Keep the vector lanes in registers while applying the sketch updates.
+#pragma unroll
+    for (int i = 0; i < VectorSize; ++i) {
+      local_ref.add_shared(vec[i]);
     }
     idx += loop_stride;
   }

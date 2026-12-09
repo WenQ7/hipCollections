@@ -40,9 +40,13 @@
 #include <cuda/std/functional>
 #include <cuda/std/limits>
 #include <thrust/device_vector.h>
+#include <thrust/host_vector.h>
 
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <cstdint>
 
 template <int32_t Words>
 struct large_key {
@@ -258,6 +262,43 @@ TEMPLATE_TEST_CASE_SIG("utility hasher compute_hash tests",
   {
     CHECK(hash(key) ==
           hash.compute_hash(reinterpret_cast<cuda::std::byte const*>(&key), sizeof(key_type)));
+  }
+}
+
+__global__ void xxhash_32_byte_ranges(cuda::std::byte const* bytes,
+                                      int lengths,
+                                      int cases,
+                                      std::uint32_t seed,
+                                      std::uint32_t* results)
+{
+  auto const index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index < cases) {
+    results[index] =
+      cuco::xxhash_32<cuda::std::byte>{seed}.compute_hash(bytes + index / lengths, index % lengths);
+  }
+}
+
+TEST_CASE("utility xxhash_32 host and device agree on unaligned byte ranges")
+{
+  constexpr int lengths = 129;
+  constexpr int offsets = 8;
+  constexpr int cases = lengths * offsets;
+  constexpr int threads = 128;
+  std::array<cuda::std::byte, lengths + offsets> bytes{};
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    bytes[i] = static_cast<cuda::std::byte>((i * 37u + 11u) & 255u);
+  }
+  thrust::device_vector<cuda::std::byte> d_bytes(bytes.begin(), bytes.end());
+  thrust::device_vector<std::uint32_t> d_results(cases);
+
+  for (auto seed : {0u, 42u, 0xffffffffu}) {
+    xxhash_32_byte_ranges<<<(cases + threads - 1) / threads, threads>>>(
+      d_bytes.data().get(), lengths, cases, seed, d_results.data().get());
+    thrust::host_vector<std::uint32_t> results = d_results;
+    cuco::xxhash_32<cuda::std::byte> const hash{seed};
+    for (int index = 0; index < cases; ++index) {
+      CHECK(results[index] == hash.compute_hash(bytes.data() + index / lengths, index % lengths));
+    }
   }
 }
 

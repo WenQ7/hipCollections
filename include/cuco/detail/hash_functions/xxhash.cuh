@@ -167,7 +167,7 @@ struct XXHash_32 {
 
     h32 += size;
 
-#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+#if (defined(__gfx936__) || defined(__gfx938__)) && defined(__HIP_DEVICE_COMPILE__)
     // Start the suffix reads before mixing the remaining complete words.
     auto const tail_size = static_cast<unsigned>(size % 4);
     auto const suffix    = static_cast<std::size_t>(size) & ~std::size_t{3};
@@ -245,7 +245,7 @@ struct XXHash_32 {
   static constexpr __host__ __device__ std::uint32_t multiply_add(std::uint32_t value,
                                                                   std::uint32_t addend) noexcept
   {
-#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+#if (defined(__gfx936__) || defined(__gfx938__)) && defined(__HIP_DEVICE_COMPILE__)
     if constexpr (!std::is_empty_v<Extent>) {
       if (!__builtin_is_constant_evaluated()) {
         // The low word of the native multiply-add implements arithmetic modulo 2^32.

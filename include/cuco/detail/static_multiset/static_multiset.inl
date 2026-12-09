@@ -37,8 +37,8 @@
 #include <cuco/detail/static_multiset/gfx938_count.cuh>
 #include <cuco/detail/storage/counter_storage.cuh>
 #endif
-#if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
-#include <cuco/detail/static_multiset/gfx938_retrieve.cuh>
+#if defined(CUCO_WAVE64_MULTISET_RETRIEVE) && CUCO_WAVE64_MULTISET_RETRIEVE
+#include <cuco/detail/static_multiset/wave64_retrieve.cuh>
 #include <cuco/detail/storage/counter_storage.cuh>
 #endif
 #include <cuco/detail/utility/cuda.hpp>
@@ -560,7 +560,7 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
                 cuda::std::is_same_v<ProbingScheme, default_probe> && bucket_size == 2 &&
                 cuda::std::is_unsigned_v<size_type> && sizeof(size_type) >= sizeof(std::uint32_t)) {
     namespace native = detail::gfx938_multiset;
-    constexpr auto max_bytes = 256u << 20;
+    constexpr auto max_bytes = 1u << 30;
     constexpr auto narrow_bytes = 64u << 20;
     constexpr auto window_slots = native::slots_per_window;
     auto const view = ref(op::count);
@@ -707,7 +707,7 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
   OutputMatchIt output_match,
   cuda::stream_ref stream) const
 {
-#if defined(CUCO_GFX938_MULTISET_RETRIEVE) && CUCO_GFX938_MULTISET_RETRIEVE
+#if defined(CUCO_WAVE64_MULTISET_RETRIEVE) && CUCO_WAVE64_MULTISET_RETRIEVE
   using probe_type = typename cuda::std::iterator_traits<InputProbeIt>::value_type;
   if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<probe_type, Key> &&
                 cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> && cg_size == 4 &&
@@ -716,7 +716,7 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
     if (n == 0) { return {output_probe, output_match}; }
     auto counter = detail::counter_storage<size_type, Scope, allocator_type>{impl_->allocator(), stream};
     counter.reset(stream);
-    namespace kernel = detail::gfx938_multiset;
+    namespace kernel = detail::wave64_multiset;
     auto const blocks = detail::grid_size(n, cg_size, kernel::queries_per_tile, kernel::block_size);
     kernel::retrieve<<<blocks, kernel::block_size, 0, stream.get()>>>(
       first, n, output_probe, output_match, counter.data(), this->ref(op::count));
