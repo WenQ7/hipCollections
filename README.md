@@ -41,29 +41,6 @@ In order to build some standalone tests, please run the following from the root 
 
 `mkdir build && cd build && cmake .. && cmake --build .`
 
-## 33-case performance comparison
-
-Build the NVBench targets for the HCU architecture in use, then run the workload
-manifest. The runner writes raw NVBench results and a CSV with GPU times and throughput.
-
-```bash
-cmake -S . -B build -DBUILD_BENCHMARKS=ON -DCMAKE_HIP_ARCHITECTURES=gfx938
-cmake --build build --parallel
-python3 benchmarks/run_perf33.py build --output perf33-results --rounds 2
-```
-
-## Experimental single-table dynamic map
-
-Include `<cuco/experimental/dynamic_map.cuh>` and instantiate
-`cuco::experimental::dynamic_map<Key, T>` to opt into a single backing table.
-Use `reserve(n)` before bulk insertion to provision for `n` live keys at up to
-50% load. An automatic growth rehash moves the live entries, synchronizes the
-supplied stream, and temporarily holds both the old and new allocations.
-The existing `cuco::dynamic_map<Key, T>` uses multiple submaps.
-
 # Current Limitations
 - No support for Windows.
 - No support for CUDA backend of HIP has been added yet.
-- On BW1101 (gfx938, DTK 26.10), HyperLogLog uses shared memory for sketches that fit the
-  kernel's default per-block budget. Larger sketches use global memory when extra
-  shared memory is unavailable.

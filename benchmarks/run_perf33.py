@@ -32,8 +32,9 @@ def run_case(binary, args, result):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run the 33 hipCollections comparison workloads")
+    parser = argparse.ArgumentParser(description="Run hipCollections benchmarks from a workload manifest")
     parser.add_argument("build_dir", type=Path, help="CMake build directory")
+    parser.add_argument("--manifest", type=Path, required=True, help="Path to the workload manifest")
     parser.add_argument("--output", type=Path, required=True, help="Directory for NVBench JSON and CSV")
     parser.add_argument("--device", type=int, default=0, help="NVBench device index")
     parser.add_argument("--rounds", type=int, default=1)
@@ -42,8 +43,7 @@ def main():
     if args.rounds < 1 or args.device < 0:
         parser.error("--rounds must be positive and --device cannot be negative")
 
-    manifest = Path(__file__).with_name("perf33.json")
-    cases = json.loads(manifest.read_text(encoding="utf-8"))
+    cases = json.loads(args.manifest.read_text(encoding="utf-8"))
     unknown = set(args.case) - {case["id"] for case in cases}
     if unknown:
         parser.error(f"Unknown case IDs: {', '.join(sorted(unknown))}")
