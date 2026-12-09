@@ -446,10 +446,14 @@ class dynamic_map {
   }
 
  private:
+  void refresh_submap_sizes(cuda::stream_ref stream);
+
   size_type size_;      ///< Number of keys in the map
   size_type capacity_;  ///< Capacity for next submap (also returned by capacity())
 
   std::vector<std::unique_ptr<map_type>> submaps_;  ///< vector of pointers to each submap
+  std::vector<size_type> submap_sizes_{0};          ///< Cached size of each submap
+  bool submap_sizes_valid_{true};
   size_type min_insert_size_;                       ///< min remaining capacity of submap for insert
   float max_load_factor_;                           ///< Maximum load factor
   Allocator alloc_;  ///< Allocator passed to submaps to allocate their device storage

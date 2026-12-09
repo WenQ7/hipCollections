@@ -27,6 +27,42 @@
 #include <thrust/sort.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+TEST_CASE("dynamic_map inserts across two submaps without replacing duplicates")
+{
+  using pair_type = cuco::pair<std::int32_t, std::int32_t>;
+  constexpr int batch = 18'000;
+  constexpr int duplicates = 1'024;
+  cuco::dynamic_map<std::int32_t, std::int32_t> map{
+    50'000, cuco::empty_key<std::int32_t>{-1}, cuco::empty_value<std::int32_t>{-1}};
+  auto const ids = cuda::counting_iterator<std::int32_t>{0};
+  auto const pairs = cuda::make_transform_iterator(
+    ids, cuda::proclaim_return_type<pair_type>(
+           [] __device__(std::int32_t key) { return pair_type{key, key + 7}; }));
+  map.insert(pairs, pairs + batch);
+  auto const initial_capacity = map.capacity();
+  map.insert(pairs + batch, pairs + 2 * batch);
+  REQUIRE(map.capacity() > initial_capacity);
+  REQUIRE(map.size() == 2 * batch);
+
+  auto const keys = cuda::make_transform_iterator(
+    ids, cuda::proclaim_return_type<std::int32_t>(
+           [] __device__(std::int32_t i) { return (i * 37) % (2 * batch); }));
+  auto const updates = cuda::make_transform_iterator(
+    keys, cuda::proclaim_return_type<pair_type>(
+            [] __device__(std::int32_t key) { return pair_type{key, key + 11}; }));
+  map.insert(updates, updates + duplicates);
+  REQUIRE(map.size() == 2 * batch);
+
+  thrust::device_vector<std::int32_t> values(duplicates);
+  map.find(keys, keys + duplicates, values.begin());
+  auto const expected = cuda::make_transform_iterator(
+    keys, cuda::proclaim_return_type<std::int32_t>(
+            [] __device__(std::int32_t key) { return key + 7; }));
+  REQUIRE(cuco::test::equal(
+    values.begin(), values.end(), expected, cuda::std::equal_to<std::int32_t>{}));
+}
 
 TEMPLATE_TEST_CASE_SIG("dynamic_map: cross-submap duplicate handling",
                        "",
@@ -145,6 +181,62 @@ TEMPLATE_TEST_CASE_SIG("dynamic_map: cross-submap duplicate handling",
     map.find(d_keys_nonexistent.begin(), d_keys_nonexistent.end(), d_results.begin());
     REQUIRE(cuco::test::all_of(
       d_results.begin(), d_results.end(), [] __device__(T val) { return val == T{-1}; }));
+  }
+
+  SECTION("find and contains handle a partial block across submaps")
+  {
+    map.insert(pairs_begin, pairs_begin + num_keys);
+    map.insert(pairs_begin_2, pairs_begin_2 + num_keys);
+
+    constexpr int num_probes = (1 << 16) + 1;
+    thrust::device_vector<T> tail_values(num_probes);
+    thrust::device_vector<bool> tail_found(num_probes);
+    auto const indices = cuda::counting_iterator<int>{0};
+    auto const probes  = cuda::make_transform_iterator(
+      indices, cuda::proclaim_return_type<Key>([] __device__(int i) {
+        return static_cast<Key>((i % 3) * num_keys + (i / 3) % num_keys);
+      }));
+    auto const found = cuda::make_transform_iterator(
+      indices, cuda::proclaim_return_type<bool>([] __device__(int i) { return i % 3 != 2; }));
+    auto const values = cuda::make_transform_iterator(
+      indices, cuda::proclaim_return_type<T>([] __device__(int i) {
+        return i % 3 == 2 ? T{-1} : static_cast<T>((i % 3) * num_keys + (i / 3) % num_keys);
+      }));
+
+    map.find(probes, probes + num_probes, tail_values.begin());
+    map.contains(probes, probes + num_probes, tail_found.begin());
+    REQUIRE(cuco::test::equal(
+      tail_values.begin(), tail_values.end(), values, cuda::std::equal_to<T>{}));
+    REQUIRE(cuco::test::equal(tail_found.begin(),
+                              tail_found.end(),
+                              found,
+                              cuda::std::equal_to<bool>{}));
+  }
+
+  SECTION("submap counts remain accurate after erase and reinsertion")
+  {
+    map.insert(pairs_begin, pairs_begin + num_keys);
+    map.insert(pairs_begin_2, pairs_begin_2 + num_keys);
+    auto const keys = cuda::counting_iterator<Key>{0};
+    constexpr auto erased = num_keys / 2;
+    map.erase(keys, keys + erased);
+    REQUIRE(map.size() == 2 * num_keys - erased);
+    map.find(keys, keys + erased, d_results.begin());
+    REQUIRE(cuco::test::all_of(
+      d_results.begin(), d_results.begin() + erased, [] __device__(T value) {
+        return value == T{-1};
+      }));
+    map.insert_or_assign(pairs_begin, pairs_begin + num_keys);
+    REQUIRE(map.size() == 2 * num_keys);
+
+    map.erase(keys + num_keys, keys + num_keys + erased);
+    map.insert(pairs_begin_2, pairs_begin_2 + num_keys);
+    REQUIRE(map.size() == 2 * num_keys);
+    map.find(keys + num_keys, keys + 2 * num_keys, d_results.begin());
+    REQUIRE(cuco::test::equal(d_results.begin(),
+                              d_results.end(),
+                              cuda::counting_iterator<T>{num_keys},
+                              cuda::std::equal_to<T>{}));
   }
 
   SECTION("erase removes keys from any submap")

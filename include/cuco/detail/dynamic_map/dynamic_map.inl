@@ -15,6 +15,9 @@
  */
 
 #include <cuco/detail/dynamic_map/kernels.cuh>
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+#include <cuco/detail/dynamic_map/gfx938_erase.cuh>
+#endif
 #include <cuco/detail/utility/cuda.hpp>
 #include <cuco/detail/utils.hpp>
 #include <cuco/operator.hpp>
@@ -115,16 +118,40 @@ template <typename Key,
           typename ProbingScheme,
           typename Allocator,
           typename Storage>
+void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::
+  refresh_submap_sizes(cuda::stream_ref stream)
+{
+  if (submap_sizes_valid_) { return; }
+  for (std::size_t i = 0; i < submaps_.size(); ++i) {
+    submap_sizes_[i] = submaps_[i]->size(stream);
+  }
+  submap_sizes_valid_ = true;
+}
+
+template <typename Key,
+          typename T,
+          typename Extent,
+          cuda::thread_scope Scope,
+          typename KeyEqual,
+          typename ProbingScheme,
+          typename Allocator,
+          typename Storage>
 template <typename InputIt>
 void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>::insert(
   InputIt first, InputIt last, cuda::stream_ref stream)
 {
   auto num_to_insert = cuco::detail::distance(first, last);
+  if (num_to_insert == 0) { return; }
+  refresh_submap_sizes(stream);
   this->reserve(size_ + num_to_insert, stream);
 
   // Fast path: single submap, no cross-submap duplicate check needed
   if (submaps_.size() == 1) {
-    size_ += submaps_.front()->insert(first, last, stream);
+    submap_sizes_valid_ = false;
+    auto const inserted = submaps_.front()->insert(first, last, stream);
+    submap_sizes_.front() += inserted;
+    size_ += inserted;
+    submap_sizes_valid_ = true;
     return;
   }
 
@@ -143,9 +170,49 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   while (num_to_insert > 0) {
     auto& cur = submaps_[submap_idx];
 
-    auto capacity_remaining = max_load_factor_ * cur->capacity() - cur->size();
+    auto const capacity_remaining = max_load_factor_ * cur->capacity() - submap_sizes_[submap_idx];
     if (capacity_remaining >= min_insert_size_) {
       auto const n = std::min(static_cast<detail::index_type>(capacity_remaining), num_to_insert);
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+      using default_probe = cuco::linear_probing<4, cuco::default_hash_function<Key>>;
+      using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+      if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                    cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                    cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                    cuda::std::is_same_v<Storage, cuco::storage<1>> &&
+                    cuda::std::is_same_v<input_type, value_type>) {
+        if (submaps_.size() == 2) {
+          auto const other_idx = 1 - submap_idx;
+          auto const other_empty = submap_sizes_[other_idx] == 0;
+          // Rebinding the hash uses the original empty-key sentinel for both slot states.
+          if (other_empty || empty_key_sentinel() == erased_key_sentinel()) {
+            submap_sizes_valid_ = false;
+            auto const inserted = [&]() -> size_type {
+              if (other_empty) { return cur->insert(first, first + n, stream); }
+              detail::counter_storage<size_type, cuda::thread_scope_device, Allocator> counter{
+                alloc_, stream};
+              counter.reset(stream);
+              constexpr int threads = 256;
+              auto const grid =
+                detail::bulk_grid_limit_gfx938(detail::grid_size(n, 4, 1, threads));
+              detail::dynamic_map_ns::insert_two_submaps<threads>
+                <<<grid, threads, 0, stream.get()>>>(
+                  first, n, counter.data(), cur->ref(cuco::op::contains, cuco::op::insert),
+                  submaps_[other_idx]->ref(cuco::op::contains, cuco::op::insert));
+              return counter.load_to_host(stream);
+            }();
+            submap_sizes_[submap_idx] += inserted;
+            size_ += inserted;
+            submap_sizes_valid_ = true;
+            first += n;
+            num_to_insert -= n;
+            ++submap_idx;
+            continue;
+          }
+        }
+      }
+#endif
 
       // Allocate and initialize device counter
       auto* d_num_successes = counter_allocator.allocate(1, stream);
@@ -169,6 +236,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
       auto constexpr block_size = cuco::detail::default_block_size();
       auto const grid_size      = cuco::detail::grid_size(n, cg_size);
 
+      submap_sizes_valid_ = false;
       detail::dynamic_map_ns::insert<cg_size, block_size>
         <<<grid_size, block_size, 0, stream.get()>>>(first,
                                                      n,
@@ -189,7 +257,9 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
       ref_allocator.deallocate(d_submap_refs, submaps_.size(), stream);
       counter_allocator.deallocate(d_num_successes, 1, stream);
 
+      submap_sizes_[submap_idx] += h_num_successes;
       size_ += h_num_successes;
+      submap_sizes_valid_ = true;
       first += n;
       num_to_insert -= n;
     }
@@ -210,14 +280,19 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   insert_or_assign(InputIt first, InputIt last, cuda::stream_ref stream)
 {
   auto num_to_insert = cuco::detail::distance(first, last);
+  if (num_to_insert == 0) { return; }
+  refresh_submap_sizes(stream);
   this->reserve(size_ + num_to_insert, stream);
 
   // Fast path: single submap
   if (submaps_.size() == 1) {
-    auto const old_size = submaps_.front()->size(stream);
+    auto const old_size = submap_sizes_.front();
+    submap_sizes_valid_ = false;
     submaps_.front()->insert_or_assign(first, last, stream);
     auto const new_size = submaps_.front()->size(stream);
+    submap_sizes_.front() = new_size;
     size_ += (new_size - old_size);
+    submap_sizes_valid_ = true;
     return;
   }
 
@@ -237,7 +312,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   while (num_to_insert > 0) {
     auto& cur = submaps_[submap_idx];
 
-    auto capacity_remaining = max_load_factor_ * cur->capacity() - cur->size();
+    auto const capacity_remaining = max_load_factor_ * cur->capacity() - submap_sizes_[submap_idx];
     if (capacity_remaining >= min_insert_size_) {
       auto const n = std::min(static_cast<detail::index_type>(capacity_remaining), num_to_insert);
 
@@ -262,8 +337,10 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 
       auto constexpr cg_size    = ProbingScheme::cg_size;
       auto constexpr block_size = cuco::detail::default_block_size();
-      auto const grid_size      = cuco::detail::grid_size(n, cg_size);
+      auto const grid_size =
+        cuco::detail::bulk_grid_limit_gfx938(cuco::detail::grid_size(n, cg_size));
 
+      submap_sizes_valid_ = false;
       detail::dynamic_map_ns::insert_or_assign<cg_size, block_size>
         <<<grid_size, block_size, 0, stream.get()>>>(first,
                                                      n,
@@ -284,7 +361,9 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
       ref_allocator.deallocate(d_submap_refs, submaps_.size(), stream);
       counter_allocator.deallocate(d_num_insertions, 1, stream);
 
+      submap_sizes_[submap_idx] += h_num_insertions;
       size_ += h_num_insertions;
+      submap_sizes_valid_ = true;
       first += n;
       num_to_insert -= n;
     }
@@ -319,6 +398,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
       submap_capacity = submaps_[submap_idx]->capacity();
     } else {
       submap_capacity = capacity_;
+      submap_sizes_.reserve(submaps_.size() + 1);
 
       if (has_erased_key) {
         submaps_.push_back(std::make_unique<map_type>(submap_capacity,
@@ -342,6 +422,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                                                       alloc_,
                                                       stream));
       }
+      submap_sizes_.push_back(0);
       capacity_ *= 2;
     }
 
@@ -372,15 +453,48 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 
   auto const num_keys = cuco::detail::distance(first, last);
   if (num_keys == 0) { return; }
+  submap_sizes_valid_ = false;
 
   // Fast path: single submap
   if (submaps_.size() == 1) {
     auto const size_before = submaps_.front()->size(stream);
     submaps_.front()->erase(first, last, stream);
     auto const size_after = submaps_.front()->size(stream);
+    submap_sizes_.front() = size_after;
     size_ -= (size_before - size_after);
+    submap_sizes_valid_ = true;
     return;
   }
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+  using default_probe = cuco::linear_probing<4, cuco::default_hash_function<Key>>;
+  using probe_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                cuda::std::is_same_v<probe_type, Key> &&
+                cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                cuda::std::is_same_v<Storage, cuco::storage<1>> &&
+                cuda::std::is_same_v<Allocator, cuco::cuda_allocator<value_type>> &&
+                Scope == cuda::thread_scope_device) {
+    auto const capacity = ref.capacity();
+    if (submaps_.size() == 2 && submaps_[1]->capacity() == capacity &&
+        capacity % 4 == 0 && capacity / 4 <= UINT32_MAX) {
+      auto* first_map = submaps_[0]->data();
+      auto* second_map = submaps_[1]->data();
+      if ((reinterpret_cast<std::uintptr_t>(first_map) |
+           reinterpret_cast<std::uintptr_t>(second_map)) % 8 == 0) {
+        std::size_t removed{};
+        if (detail::dynamic_map_ns::try_grouped_erase(
+              first, num_keys, first_map, second_map, static_cast<std::uint32_t>(capacity / 4),
+              hash_function(), empty_key_sentinel(), erased_key_sentinel(),
+              empty_value_sentinel(), alloc_, stream, removed)) {
+          size_ -= removed;
+          return;
+        }
+      }
+    }
+  }
+#endif
 
   // Multiple submaps: use kernel to erase from all submaps in parallel
   using erase_ref_type = decltype(submaps_.front()->ref(cuco::op::erase));
@@ -411,9 +525,15 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
 
-  auto constexpr cg_size    = ProbingScheme::cg_size;
-  auto constexpr block_size = cuco::detail::default_block_size();
-  auto const grid_size      = cuco::detail::grid_size(num_keys, cg_size);
+  auto constexpr cg_size = ProbingScheme::cg_size;
+  auto constexpr block_size =
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    256;
+#else
+    cuco::detail::default_block_size();
+#endif
+  auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(
+    cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size));
 
   detail::dynamic_map_ns::erase<cg_size, block_size><<<grid_size, block_size, 0, stream.get()>>>(
     first, num_keys, d_num_successes, d_refs, static_cast<uint32_t>(submaps_.size()));
@@ -449,6 +569,7 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
 
   auto const num_keys = cuco::detail::distance(first, last);
   if (num_keys == 0) { return; }
+  submap_sizes_valid_ = false;
 
   // Fast path: single submap
   if (submaps_.size() == 1) {
@@ -476,9 +597,15 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                                 cudaMemcpyHostToDevice,
                                 stream.get()));
 
-  auto constexpr cg_size    = ProbingScheme::cg_size;
-  auto constexpr block_size = cuco::detail::default_block_size();
-  auto const grid_size      = cuco::detail::grid_size(num_keys, cg_size);
+  auto constexpr cg_size = ProbingScheme::cg_size;
+  auto constexpr block_size =
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    256;
+#else
+    cuco::detail::default_block_size();
+#endif
+  auto const grid_size = cuco::detail::bulk_grid_limit_gfx938(
+    cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size));
 
   // For async, we don't track success count
   using counter_allocator_type =
@@ -531,6 +658,92 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
     submaps_.front()->find_async(first, last, output_begin, stream);
     return;
   }
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+  using default_probe = cuco::linear_probing<4, cuco::default_hash_function<Key>>;
+  using probe_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+  using slot_type = typename map_type::value_type;
+  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                cuda::std::is_same_v<probe_type, Key> &&
+                cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                cuda::std::is_same_v<Storage, cuco::storage<1>> && sizeof(slot_type) == 8) {
+    using view = detail::dynamic_map_ns::packed_find_submap<slot_type>;
+    std::vector<view> host_views;
+    host_views.reserve(submaps_.size());
+    for (auto const& map : submaps_) {
+      auto const capacity = map->capacity();
+      auto const* slots = map->data();
+      if (capacity % 4 != 0 || capacity / 4 < 2 || capacity / 4 > UINT32_MAX ||
+          reinterpret_cast<std::uintptr_t>(slots) % 16 != 0) { break; }
+      host_views.push_back(
+        view{slots, detail::gfx938_bucket_divisor{static_cast<std::uint32_t>(capacity / 4)}});
+    }
+    if (submaps_.size() == 2 && host_views.size() == 2 && num_keys >= (1 << 16)) {
+      constexpr int threads = 256;
+      if constexpr (Scope == cuda::thread_scope_device) {
+        constexpr auto min_slots = (256u << 20) / sizeof(slot_type);
+        auto const total_slots = (std::uint64_t{host_views[0].windows.divisor} +
+                                  host_views[1].windows.divisor) *
+                                 4;
+        // For large batches over large tables, a tile overlaps two lookups and reads the
+        // second submap only on misses in the first.
+        if (num_keys >= (1 << 20) && total_slots >= min_slots &&
+            static_cast<std::uint64_t>(num_keys) >= total_slots / 6) {
+          auto const grid =
+            detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 2, threads));
+          detail::dynamic_map_ns::find_paired_submaps<threads>
+            <<<grid, threads, 0, stream.get()>>>(first,
+                                                num_keys,
+                                                output_begin,
+                                                host_views[0],
+                                                host_views[1],
+                                                hash_function(),
+                                                empty_key_sentinel(),
+                                                erased_key_sentinel(),
+                                                empty_value_sentinel());
+          return;
+        }
+      }
+      auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 1, threads));
+      detail::dynamic_map_ns::find_parallel_submaps<threads>
+        <<<grid, threads, 0, stream.get()>>>(first,
+                                            num_keys,
+                                            output_begin,
+                                            host_views[0],
+                                            host_views[1],
+                                            hash_function(),
+                                            empty_key_sentinel(),
+                                            erased_key_sentinel(),
+                                            empty_value_sentinel());
+      return;
+    }
+    if (host_views.size() == submaps_.size()) {
+      using allocator = typename std::allocator_traits<Allocator>::template rebind_alloc<view>;
+      auto view_alloc = allocator{alloc_};
+      auto* views = view_alloc.allocate(host_views.size(), stream);
+      CUCO_CUDA_TRY(cudaMemcpyAsync(views,
+                                    host_views.data(),
+                                    sizeof(view) * host_views.size(),
+                                    cudaMemcpyHostToDevice,
+                                    stream.get()));
+      constexpr int threads = 256;
+      auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 1, 1, threads));
+      detail::dynamic_map_ns::find_packed_windows<threads>
+        <<<grid, threads, 0, stream.get()>>>(first,
+                                            num_keys,
+                                            output_begin,
+                                            views,
+                                            static_cast<std::uint32_t>(host_views.size()),
+                                            hash_function(),
+                                            empty_key_sentinel(),
+                                            erased_key_sentinel(),
+                                            empty_value_sentinel());
+      view_alloc.deallocate(views, host_views.size(), stream);
+      return;
+    }
+  }
+#endif
 
   using ref_type = decltype(submaps_.front()->ref(cuco::op::find));
 
@@ -642,6 +855,15 @@ dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>:
   // Fast path: single submap
   if (submaps_.size() == 1) { return submaps_.front()->retrieve_all(keys_out, values_out, stream); }
 
+#if defined(CUCO_GFX938_RETRIEVE_ALL) && CUCO_GFX938_RETRIEVE_ALL
+  // Each submap can compact its contiguous storage without looking up a submap per slot.
+  for (auto const& submap : submaps_) {
+    auto const end = submap->retrieve_all(keys_out, values_out, stream);
+    keys_out = end.first;
+    values_out = end.second;
+  }
+  return {keys_out, values_out};
+#else
   // Multiple submaps: use kernel
   using slot_type = typename map_type::value_type;
 
@@ -714,6 +936,7 @@ dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>:
   counter_allocator.deallocate(d_num_out, 1, stream);
 
   return {keys_out + h_num_out, values_out + h_num_out};
+#endif
 }
 
 }  // namespace cuco

@@ -16,6 +16,9 @@
 #pragma once
 
 #include <cuco/detail/bitwise_compare.cuh>
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+#include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
+#endif
 #include <cuco/detail/utility/cuda.cuh>
 
 #if defined(__HIP_PLATFORM_NVIDIA__) or defined(__HIP_PLATFORM_NVCC__)
@@ -28,7 +31,9 @@ namespace cub = hipcub;
 #endif
 
 #include <cuda/atomic>
+#include <cuda/std/algorithm>
 #include <cuda/std/atomic>
+#include <cuda/std/bit>
 #include <cuda/std/iterator>
 
 #if defined(__HIP_PLATFORM_NVIDIA__) or defined(__HIP_PLATFORM_NVCC__)
@@ -62,12 +67,13 @@ CUCO_SUPPRESS_KERNEL_WARNINGS
  * @param num_submaps Total number of submaps
  */
 template <int CGSize, int BlockSize, typename InputIt, typename AtomicT, typename Ref>
-CUCO_KERNEL void insert(InputIt first,
-                        cuco::detail::index_type n,
-                        AtomicT* num_successes,
-                        Ref* submap_refs,
-                        uint32_t insert_idx,
-                        uint32_t num_submaps)
+CUCO_KERNEL __launch_bounds__(BlockSize) void insert(
+  InputIt first,
+  cuco::detail::index_type n,
+  AtomicT* num_successes,
+  Ref* submap_refs,
+  uint32_t insert_idx,
+  uint32_t num_submaps)
 {
   using BlockReduce = cub::BlockReduce<std::size_t, BlockSize>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
@@ -133,12 +139,13 @@ CUCO_KERNEL void insert(InputIt first,
  * @param num_submaps Total number of submaps
  */
 template <int CGSize, int BlockSize, typename InputIt, typename AtomicT, typename Ref>
-CUCO_KERNEL void insert_or_assign(InputIt first,
-                                  cuco::detail::index_type n,
-                                  AtomicT* num_insertions,
-                                  Ref* submap_refs,
-                                  uint32_t insert_idx,
-                                  uint32_t num_submaps)
+CUCO_KERNEL __launch_bounds__(BlockSize) void insert_or_assign(
+  InputIt first,
+  cuco::detail::index_type n,
+  AtomicT* num_insertions,
+  Ref* submap_refs,
+  uint32_t insert_idx,
+  uint32_t num_submaps)
 {
   using BlockReduce = cub::BlockReduce<std::size_t, BlockSize>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
@@ -208,11 +215,12 @@ CUCO_KERNEL void insert_or_assign(InputIt first,
  * @param num_submaps Total number of submaps
  */
 template <int CGSize, int BlockSize, typename InputIt, typename AtomicT, typename Ref>
-CUCO_KERNEL void erase(InputIt first,
-                       cuco::detail::index_type n,
-                       AtomicT* num_successes,
-                       Ref* submap_refs,
-                       uint32_t num_submaps)
+CUCO_KERNEL __launch_bounds__(BlockSize) void erase(
+  InputIt first,
+  cuco::detail::index_type n,
+  AtomicT* num_successes,
+  Ref* submap_refs,
+  uint32_t num_submaps)
 {
   using BlockReduce = cub::BlockReduce<std::size_t, BlockSize>;
   __shared__ typename BlockReduce::TempStorage temp_storage;
@@ -277,21 +285,17 @@ CUCO_KERNEL void find(InputIt first,
                       Ref const* submap_refs,
                       uint32_t num_submaps)
 {
-  using mapped_type = typename Ref::mapped_type;
-
   auto const empty_value_sentinel = submap_refs[0].empty_value_sentinel();
 
   auto const loop_stride = cuco::detail::grid_stride() / CGSize;
   auto idx               = cuco::detail::global_thread_id() / CGSize;
 
-  __shared__ mapped_type write_buffer[BlockSize];
-
   while (idx < n) {
     typename cuda::std::iterator_traits<InputIt>::value_type const key{*(first + idx)};
     auto found_value = empty_value_sentinel;
-    bool found       = false;
 
     if constexpr (CGSize == 1) {
+      bool found = false;
       for (uint32_t i = 0; i < num_submaps && !found; ++i) {
         auto const result = submap_refs[i].find(key);
         if (result != submap_refs[i].end()) {
@@ -299,23 +303,31 @@ CUCO_KERNEL void find(InputIt first,
           found       = true;
         }
       }
-      write_buffer[threadIdx.x] = found_value;
-      __syncthreads();
-      *(output_begin + idx) = write_buffer[threadIdx.x];
+      *(output_begin + idx) = found_value;
     } else {
       auto const tile = cg::tiled_partition<CGSize>(cg::this_thread_block());
 
-      for (uint32_t i = 0; i < num_submaps && !found; ++i) {
-        auto const result = submap_refs[i].find(tile, key);
-        if (result != submap_refs[i].end()) {
-          found_value = result->second;
-          found       = true;
+#if defined(__HIP_PLATFORM_AMD__)
+      if constexpr (Ref::bulk_find_payload_enabled) {
+        for (uint32_t i = 0; i < num_submaps; ++i) {
+          found_value = submap_refs[i].find_payload(tile, key);
+          // The mapped sentinel is reserved. A hit can reuse the packed bucket's loaded value.
+          if (found_value != empty_value_sentinel) { break; }
+        }
+      } else
+#endif
+      {
+        bool found = false;
+        for (uint32_t i = 0; i < num_submaps && !found; ++i) {
+          auto const result = submap_refs[i].find(tile, key);
+          if (result != submap_refs[i].end()) {
+            found_value = result->second;
+            found       = true;
+          }
         }
       }
 
-      if (tile.thread_rank() == 0) { write_buffer[threadIdx.x / CGSize] = found_value; }
-      __syncthreads();
-      if (tile.thread_rank() == 0) { *(output_begin + idx) = write_buffer[threadIdx.x / CGSize]; }
+      if (tile.thread_rank() == 0) { *(output_begin + idx) = found_value; }
     }
     idx += loop_stride;
   }
@@ -433,6 +445,224 @@ CUCO_KERNEL void retrieve_all(KeyOut keys_out,
   }
 }
 
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+template <class Slot>
+struct packed_find_submap {
+  Slot const* slots;
+  gfx938_bucket_divisor windows;
+};
+
+struct cached_probe_hash {
+  std::uint32_t value;
+  __device__ std::uint32_t operator()(std::int32_t) const { return value; }
+};
+
+template <int Threads, class InputIt, class Counter, class Ref>
+CUCO_KERNEL __launch_bounds__(Threads) void insert_two_submaps(
+  InputIt first, cuco::detail::index_type n, Counter* counter, Ref target, Ref other)
+{
+  constexpr int tile_size = 4;
+  auto const tile = cg::tiled_partition<tile_size>(cg::this_thread_block());
+  auto const stride = cuco::detail::grid_stride() / tile_size;
+  std::size_t local_count = 0;
+  for (auto i = cuco::detail::global_thread_id() / tile_size; i < n; i += stride) {
+    typename Ref::value_type const pair{*(first + i)};
+    auto const hash = cached_probe_hash{target.hash_function()(pair.first)};
+    if (!other.rebind_hash_function(hash).contains(tile, pair.first)) {
+      if (target.rebind_hash_function(hash).insert(tile, pair) && tile.thread_rank() == 0) {
+        ++local_count;
+      }
+    }
+  }
+  using reducer = cub::BlockReduce<std::size_t, Threads>;
+  __shared__ typename reducer::TempStorage scratch;
+  auto const count = reducer(scratch).Sum(local_count);
+  if (threadIdx.x == 0 && count != 0) {
+    counter->fetch_add(count, cuda::memory_order_relaxed);
+  }
+}
+
+template <int Threads, class Slot, class InputIt, class OutputIt, class Hash>
+CUCO_KERNEL __launch_bounds__(Threads) void find_parallel_submaps(
+  InputIt first,
+  cuco::detail::index_type n,
+  OutputIt output,
+  packed_find_submap<Slot> first_map,
+  packed_find_submap<Slot> second_map,
+  Hash hash,
+  std::int32_t empty_key,
+  std::int32_t erased_key,
+  std::int32_t empty_value)
+{
+  auto const block = cg::this_thread_block();
+  auto const tile = cg::tiled_partition<4>(block);
+  auto const half = cg::tiled_partition<2>(block);
+  auto const rank = tile.thread_rank();
+  auto const map = rank < 2 ? first_map : second_map;
+  auto const stride = cuco::detail::grid_stride() / 4;
+  for (auto i = cuco::detail::global_thread_id() / 4; i < n; i += stride) {
+    auto const key = *(first + i);
+    auto result = empty_value;
+    if (key != empty_key && key != erased_key) {
+      auto const home = map.windows.remainder(hash(key));
+      auto window = home;
+      bool active = true;
+      do {
+        bool matched = false;
+        auto value = empty_value;
+        if (active) {
+          Slot slots[2];
+          auto const* address = map.slots + std::size_t{window} * 4 + half.thread_rank() * 2;
+          __builtin_memcpy(slots, __builtin_assume_aligned(address, 16), sizeof(slots));
+          auto const first_match = slots[0].first == key;
+          matched = first_match || slots[1].first == key;
+          value = first_match ? slots[0].second : slots[1].second;
+          active = !half.any(slots[0].first == empty_key || slots[1].first == empty_key);
+          if (++window == map.windows.divisor) { window = 0; }
+          active &= window != home;
+        }
+        auto const hits = tile.ballot(matched);
+        if (hits != 0) {
+          result = tile.shfl(value, __ffs(static_cast<int>(hits)) - 1);
+          break;
+        }
+      } while (tile.any(active));
+    }
+    if (rank == 0) { *(output + i) = result; }
+  }
+}
+
+template <int Threads, class Slot, class InputIt, class OutputIt, class Hash>
+CUCO_KERNEL __launch_bounds__(Threads) void find_paired_submaps(
+  InputIt first,
+  cuco::detail::index_type n,
+  OutputIt output,
+  packed_find_submap<Slot> first_map,
+  packed_find_submap<Slot> second_map,
+  Hash hash,
+  std::int32_t empty_key,
+  std::int32_t erased_key,
+  std::int32_t empty_value)
+{
+  using bits_type   = std::uint64_t;
+  using atomic_slot = cuda::atomic_ref<bits_type const, cuda::thread_scope_device>;
+  static_assert(alignof(Slot) >= atomic_slot::required_alignment);
+  constexpr int tile_size         = 4;
+  constexpr int queries_per_block = Threads / tile_size * 2;
+  auto const tile = cg::tiled_partition<tile_size>(cg::this_thread_block());
+  auto const rank = tile.thread_rank();
+  auto const blocks_span = static_cast<cuco::detail::index_type>(gridDim.x) * queries_per_block;
+  auto const chunk = (n / blocks_span + (n % blocks_span != 0)) * queries_per_block;
+  auto const start = static_cast<cuco::detail::index_type>(blockIdx.x) * chunk;
+  auto const end   = cuda::std::min(n, start + chunk);
+
+  auto const read = [&](packed_find_submap<Slot> map, std::uint32_t window) {
+    auto const* address        = map.slots + std::size_t{window} * tile_size + rank;
+    auto const* packed_address = reinterpret_cast<bits_type const*>(address);
+    return atomic_slot{*packed_address}.load(cuda::memory_order_relaxed);
+  };
+  auto const finish = [&](packed_find_submap<Slot> map,
+                         std::uint32_t home,
+                         std::int32_t key,
+                         bits_type bits) {
+    auto window = home;
+    do {
+      auto const slot = cuda::std::bit_cast<Slot>(bits);
+      auto const hits = tile.ballot(slot.first == key);
+      if (hits != 0) { return tile.shfl(slot.second, __ffs(static_cast<int>(hits)) - 1); }
+      if (tile.any(slot.first == empty_key)) { return empty_value; }
+      if (++window == map.windows.divisor) { window = 0; }
+      if (window == home) { return empty_value; }
+      bits = read(map, window);
+    } while (true);
+  };
+
+  for (auto i = start + (threadIdx.x / tile_size) * 2; i < end; i += queries_per_block) {
+    std::int32_t const key0 = *(first + i);
+    std::int32_t const key1 = i + 1 < end ? *(first + i + 1) : empty_key;
+    auto const valid0       = key0 != empty_key && key0 != erased_key;
+    auto const valid1       = key1 != empty_key && key1 != erased_key;
+    auto const hash0        = hash(key0);
+    auto const hash1        = hash(key1);
+    auto const home0        = first_map.windows.remainder(hash0);
+    auto const home1        = first_map.windows.remainder(hash1);
+    auto word0              = valid0 ? read(first_map, home0) : bits_type{};
+    auto word1              = valid1 ? read(first_map, home1) : bits_type{};
+    // Issue both initial loads before resolving either probe.
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("" : "+v"(word0), "+v"(word1));
+#endif
+    auto result0 = valid0 ? finish(first_map, home0, key0, word0) : empty_value;
+    auto result1 = valid1 ? finish(first_map, home1, key1, word1) : empty_value;
+    auto const need0 = valid0 && result0 == empty_value;
+    auto const need1 = valid1 && result1 == empty_value;
+    if (need0 || need1) {
+      auto const next0 = second_map.windows.remainder(hash0);
+      auto const next1 = second_map.windows.remainder(hash1);
+      auto next_word0  = need0 ? read(second_map, next0) : bits_type{};
+      auto next_word1  = need1 ? read(second_map, next1) : bits_type{};
+#if defined(__HIP_DEVICE_COMPILE__)
+      asm volatile("" : "+v"(next_word0), "+v"(next_word1));
+#endif
+      if (need0) { result0 = finish(second_map, next0, key0, next_word0); }
+      if (need1) { result1 = finish(second_map, next1, key1, next_word1); }
+    }
+    if (rank == 0) {
+      *(output + i) = result0;
+      if (i + 1 < end) { *(output + i + 1) = result1; }
+    }
+  }
+}
+
+template <int Threads, class Slot, class InputIt, class OutputIt, class Hash>
+CUCO_KERNEL __launch_bounds__(Threads) void find_packed_windows(
+  InputIt first,
+  cuco::detail::index_type n,
+  OutputIt output,
+  packed_find_submap<Slot> const* submaps,
+  std::uint32_t num_submaps,
+  Hash hash,
+  std::int32_t empty_key,
+  std::int32_t erased_key,
+  std::int32_t empty_value)
+{
+  // Four-lane linear probing visits consecutive groups of four slots.
+  constexpr int slots_per_window = 4;
+  auto const stride = cuco::detail::grid_stride();
+  for (auto i = cuco::detail::global_thread_id(); i < n; i += stride) {
+    auto const key = *(first + i);
+    auto result = empty_value;
+    bool found = false;
+    if (key != empty_key && key != erased_key) {
+      auto const hashed = hash(key);
+      for (std::uint32_t map_idx = 0; map_idx < num_submaps && !found; ++map_idx) {
+        auto const submap = submaps[map_idx];
+        auto const first_window = submap.windows.remainder(hashed);
+        auto window = first_window;
+        do {
+          Slot candidates[slots_per_window];
+          auto const* address = submap.slots + std::size_t{window} * slots_per_window;
+          __builtin_memcpy(candidates, __builtin_assume_aligned(address, 16), sizeof(candidates));
+          bool saw_empty = false;
+#pragma unroll
+          for (int lane = 0; lane < slots_per_window; ++lane) {
+            auto const slot = candidates[lane];
+            if (slot.first == key) {
+              result = slot.second;
+              found = true;
+            }
+            saw_empty |= slot.first == empty_key;
+          }
+          if (found || saw_empty) { break; }
+          if (++window == submap.windows.divisor) { window = 0; }
+        } while (window != first_window);
+      }
+    }
+    *(output + i) = result;
+  }
+}
+#endif
+
 template <int CGSize, int BlockSize, typename InputIt, typename OutputIt, typename Ref>
 CUCO_KERNEL void contains(InputIt first,
                           cuco::detail::index_type n,
@@ -443,8 +673,6 @@ CUCO_KERNEL void contains(InputIt first,
   auto const loop_stride = cuco::detail::grid_stride() / CGSize;
   auto idx               = cuco::detail::global_thread_id() / CGSize;
 
-  __shared__ bool write_buffer[BlockSize];
-
   while (idx < n) {
     typename cuda::std::iterator_traits<InputIt>::value_type const key{*(first + idx)};
     bool found = false;
@@ -453,9 +681,7 @@ CUCO_KERNEL void contains(InputIt first,
       for (uint32_t i = 0; i < num_submaps && !found; ++i) {
         found = submap_refs[i].contains(key);
       }
-      write_buffer[threadIdx.x] = found;
-      __syncthreads();
-      *(output_begin + idx) = write_buffer[threadIdx.x];
+      *(output_begin + idx) = found;
     } else {
       auto const tile = cg::tiled_partition<CGSize>(cg::this_thread_block());
 
@@ -463,9 +689,7 @@ CUCO_KERNEL void contains(InputIt first,
         found = submap_refs[i].contains(tile, key);
       }
 
-      if (tile.thread_rank() == 0) { write_buffer[threadIdx.x / CGSize] = found; }
-      __syncthreads();
-      if (tile.thread_rank() == 0) { *(output_begin + idx) = write_buffer[threadIdx.x / CGSize]; }
+      if (tile.thread_rank() == 0) { *(output_begin + idx) = found; }
     }
     idx += loop_stride;
   }

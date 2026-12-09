@@ -136,6 +136,39 @@ TEMPLATE_TEST_CASE_SIG("dynamic_map retrieve_all tests",
       thrust::equal(d_values.begin() + num_keys / 2, d_values.end(), retrieved_values.begin()));
   }
 
+  SECTION("retrieve_all across submaps preserves pairs after erase")
+  {
+    using pair_type = cuco::pair<Key, Value>;
+    cuco::dynamic_map<Key, Value> small_map{
+      50'000, cuco::empty_key<Key>{-1}, cuco::empty_value<Value>{-1}, cuco::erased_key<Key>{-2}};
+    auto const first = cuda::counting_iterator<Key>{0};
+    auto const pairs = cuda::make_transform_iterator(
+      first, cuda::proclaim_return_type<pair_type>([] __device__(Key key) {
+        return pair_type{key, static_cast<Value>(key + 11)};
+      }));
+    auto const initial_capacity = small_map.capacity();
+    small_map.insert(pairs, pairs + 40'000);
+    REQUIRE(small_map.capacity() > initial_capacity);
+    small_map.erase(first + 15'000, first + 35'000);
+    REQUIRE(small_map.size() == 20'000);
+
+    thrust::device_vector<Key> keys(20'000);
+    thrust::device_vector<Value> values(20'000);
+    auto const ends = small_map.retrieve_all(keys.begin(), values.begin());
+    REQUIRE(ends.first == keys.end());
+    REQUIRE(ends.second == values.end());
+    thrust::sort_by_key(keys.begin(), keys.end(), values.begin());
+
+    auto const expected = cuda::make_transform_iterator(
+      first, cuda::proclaim_return_type<Key>(
+               [] __device__(Key i) { return i < 15'000 ? i : i + 20'000; }));
+    auto const expected_values = cuda::make_transform_iterator(
+      expected, cuda::proclaim_return_type<Value>(
+                  [] __device__(Key key) { return static_cast<Value>(key + 11); }));
+    REQUIRE(thrust::equal(keys.begin(), ends.first, expected));
+    REQUIRE(thrust::equal(values.begin(), ends.second, expected_values));
+  }
+
   SECTION("retrieve_all on empty map")
   {
     thrust::device_vector<Key> retrieved_keys(0);
