@@ -25,7 +25,11 @@
 #include <nvbench/nvbench.cuh>
 
 #include <thrust/device_vector.h>
+#include <thrust/sort.h>
 #include <thrust/transform.h>
+#include <thrust/unique.h>
+
+#include <type_traits>
 
 using namespace cuco::benchmark;  // defaults, dist_from_state
 using namespace cuco::utility;    // key_generator, distribution
@@ -55,6 +59,13 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_insert(
     return pair_type(key, {});
   });
 
+  auto expected_keys = num_keys;
+  if constexpr (!std::is_same_v<Dist, distribution::unique>) {
+    // The timed input pairs are already materialized in their original order.
+    thrust::sort(keys.begin(), keys.end());
+    expected_keys = thrust::unique(keys.begin(), keys.end()) - keys.begin();
+  }
+
   {
     cuco::dynamic_map<Key, Value> checked{
       cuco::extent<std::size_t>{static_cast<std::size_t>(initial_size)},
@@ -62,12 +73,12 @@ std::enable_if_t<(sizeof(Key) == sizeof(Value)), void> dynamic_map_insert(
     for (int64_t i = 0; i < num_keys; i += batch_size) {
       checked.insert(pairs.begin() + i, pairs.begin() + i + batch_size);
     }
-    if (checked.size() != static_cast<std::size_t>(num_keys)) {
+    if (checked.size() != static_cast<std::size_t>(expected_keys)) {
       throw std::runtime_error("dynamic_map historical insert validation failed");
     }
   }
   state.add_element_count(num_keys);
-  state.add_summary("ValidatedKeys").set_int64("value", num_keys);
+  state.add_summary("ValidatedKeys").set_int64("value", expected_keys);
 
   state.exec(
     nvbench::exec_tag::sync | nvbench::exec_tag::timer, [&](nvbench::launch& launch, auto& timer) {
