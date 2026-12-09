@@ -154,15 +154,16 @@ bucket_storage_ref<T, BucketSize, Extent>::extent() const noexcept
 template <typename T, int BucketSize, typename Extent, typename Allocator>
 constexpr bucket_storage<T, BucketSize, Extent, Allocator>::bucket_storage(
   Extent size, Allocator const& allocator, cuda::stream_ref stream)
-  : extent_{size}, allocator_{allocator}, slots_{[this, &stream]() {
+  : extent_{size}, slots_{[this, &allocator, stream]() {
       constexpr std::size_t align  = ref_type::alignment;
       constexpr std::size_t extra  = (align - 1) / sizeof(value_type) + 1;
       std::size_t const alloc_size = static_cast<std::size_t>(capacity()) + extra;
-      auto* const raw_ptr          = allocator_.allocate(alloc_size, stream);
+      aligned_deleter deleter{nullptr, alloc_size, allocator, stream};
+      auto* const raw_ptr = deleter.allocator_.allocate(alloc_size, stream);
+      deleter.raw_ptr_    = raw_ptr;
       auto* const aligned_ptr      = reinterpret_cast<value_type*>(
         (reinterpret_cast<cuda::std::uintptr_t>(raw_ptr) + align - 1) & ~(align - 1));
-      return std::unique_ptr<value_type, aligned_deleter>{
-        aligned_ptr, aligned_deleter{raw_ptr, alloc_size, allocator_, stream}};
+      return std::unique_ptr<value_type, aligned_deleter>{aligned_ptr, std::move(deleter)};
     }()}
 {
 }
@@ -178,7 +179,7 @@ template <typename T, int BucketSize, typename Extent, typename Allocator>
 constexpr typename bucket_storage<T, BucketSize, Extent, Allocator>::allocator_type
 bucket_storage<T, BucketSize, Extent, Allocator>::allocator() const noexcept
 {
-  return allocator_;
+  return slots_.get_deleter().allocator_;
 }
 
 template <typename T, int BucketSize, typename Extent, typename Allocator>
@@ -208,7 +209,8 @@ void bucket_storage<T, BucketSize, Extent, Allocator>::initialize_async(value_ty
 
 #if defined(CUCO_GFX938_VECTOR_INIT) && CUCO_GFX938_VECTOR_INIT
   if constexpr (cuda::std::is_trivially_copyable_v<T> && 16 % sizeof(T) == 0) {
-    if (reinterpret_cast<std::uintptr_t>(this->data()) % 16 == 0) {
+    if (detail::use_gfx938_fast_path() &&
+        reinterpret_cast<std::uintptr_t>(this->data()) % 16 == 0) {
       constexpr int block_size = 256;
       auto const blocks = detail::bulk_grid_limit_gfx938(
         detail::grid_size(this->capacity(), 1, 16 / sizeof(T), block_size));

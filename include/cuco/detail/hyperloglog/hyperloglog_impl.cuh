@@ -221,6 +221,9 @@ class hyperloglog_impl {
     if (num_items == 0) { return; }
 
     auto const shmem_bytes = sketch_bytes();
+#if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
+    auto const use_tuning = cuco::detail::use_gfx938_fast_path();
+#endif
     auto launch_shared = [&](auto thread_limit, auto pack_registers) {
       constexpr int threads = decltype(thread_limit)::value;
       constexpr bool packed = decltype(pack_registers)::value;
@@ -258,7 +261,7 @@ class hyperloglog_impl {
 #if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
         if constexpr (!packed && cuda::std::is_integral_v<value_type> && sizeof(value_type) == 4) {
           // A wide load needs enough tiles to keep the device busy.
-          wide = num_items >= (1 << 24) && (address & 127u) == 0;
+          wide = use_tuning && num_items >= (1 << 24) && (address & 127u) == 0;
         }
 #endif
         auto const alignment = wide ? 128 : 1 << cuda::std::countr_zero(address | vector_bytes);
@@ -297,10 +300,12 @@ class hyperloglog_impl {
 
 #if defined(CUCO_GFX938_HLL_TUNING) && CUCO_GFX938_HLL_TUNING
     int device = -1, shared_per_cu = 0, max_threads = 0;
-    CUCO_CUDA_TRY(hipGetDevice(&device));
-    CUCO_CUDA_TRY(hipDeviceGetAttribute(
-      &shared_per_cu, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, device));
-    CUCO_CUDA_TRY(hipDeviceGetAttribute(&max_threads, hipDeviceAttributeMaxThreadsPerBlock, device));
+    if (use_tuning) {
+      CUCO_CUDA_TRY(hipGetDevice(&device));
+      CUCO_CUDA_TRY(hipDeviceGetAttribute(
+        &shared_per_cu, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, device));
+      CUCO_CUDA_TRY(hipDeviceGetAttribute(&max_threads, hipDeviceAttributeMaxThreadsPerBlock, device));
+    }
     // When LDS limits the number of resident blocks, use more waves per block.
     auto const local_budget = static_cast<std::size_t>(shared_per_cu);
     if (max_threads >= 1024 && shared_per_cu > 0 && shmem_bytes > local_budget / 4 &&

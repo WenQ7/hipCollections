@@ -50,6 +50,12 @@ class storage : StorageImpl::template impl<T, Extent, Allocator> {
   using impl_type::num_buckets;
   using impl_type::ref;
 
+  /// Orders storage release after the last operation on the supplied stream.
+  constexpr void set_deallocation_stream(cuda::stream_ref stream) noexcept
+  {
+    static_cast<impl_type&>(*this).set_deallocation_stream(stream);
+  }
+
   /**
    * @brief Constructs storage.
    *

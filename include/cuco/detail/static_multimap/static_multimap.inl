@@ -231,7 +231,7 @@ bool static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, 
     auto view = ref(op::insert);
     auto const extent = static_cast<std::size_t>(view.bucket_extent());
     auto const buckets = extent / 16;
-    if (extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
+    if (detail::use_gfx938_fast_path() && extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
         view.empty_key_sentinel() == view.erased_key_sentinel()) {
       auto const n = cuco::detail::distance(first, last);
       if (n == 0) {
@@ -615,7 +615,8 @@ static_multimap<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stora
     auto const extent = static_cast<std::size_t>(view.bucket_extent());
     auto const buckets = extent / 16;
     auto const aligned = reinterpret_cast<std::uintptr_t>(view.storage_ref().data()) % 16 == 0;
-    if (n >= (1 << 16) && aligned && extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
+    if (detail::use_gfx938_fast_path() && n >= (1 << 16) && aligned &&
+        extent % 16 == 0 && buckets > 2 && buckets <= UINT32_MAX &&
         view.empty_key_sentinel() == view.erased_key_sentinel()) {
       constexpr int threads = 256;
       constexpr int queries_per_block = 1024;

@@ -104,7 +104,8 @@ void dispatch_insert(Ref const& ref, Launch launch)
 {
 #if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
   if constexpr (Ref::cg_size > 1 && has_erase_free_insert<Ref>) {
-    if (cuco::detail::bitwise_compare(ref.empty_key_sentinel(), ref.erased_key_sentinel())) {
+    if (use_gfx938_fast_path() &&
+        cuco::detail::bitwise_compare(ref.empty_key_sentinel(), ref.erased_key_sentinel())) {
       launch(cuda::std::true_type{});
       return;
     }
@@ -465,7 +466,7 @@ class open_addressing_impl {
       constexpr auto slots_per_l2 = (8u << 20) / sizeof(value_type);
       auto const slots = storage_.capacity();
       // Overlap probes for large batches on tables that exceed the gfx938 L2.
-      if (slots >= 2 * slots_per_l2 && num_keys >= (1u << 19) &&
+      if (use_gfx938_fast_path() && slots >= 2 * slots_per_l2 && num_keys >= (1u << 19) &&
           static_cast<cuda::std::uint64_t>(num_keys) >= slots / 32 + (slots % 32 != 0) &&
           cuco::detail::bitwise_compare(container_ref.erased_key_sentinel(),
                                         container_ref.empty_key_sentinel())) {
@@ -646,32 +647,34 @@ class open_addressing_impl {
     auto const grid_size = cuco::detail::grid_size(num_keys, cg_size, cuco::detail::default_stride(), block_size);
 
 #if defined(CUCO_GFX938_PAIRED_CONTAINS) && CUCO_GFX938_PAIRED_CONTAINS
-    if constexpr (uses_paired_contains<Ref>) {
-      if constexpr (Ref::bulk_contains_vector_window_enabled) {
-        constexpr auto alignment = cg_size * sizeof(value_type);
-        constexpr auto slots_per_l2 = (8u << 20) / sizeof(value_type);
-        constexpr auto small_limit = (sizeof(value_type) == 4 ? 4u : 1u) * slots_per_l2;
-        auto const capacity = storage_.capacity();
-        // Four-slot reads regress at intermediate capacities and on large 64-bit key tables.
-        auto const use_vector =
-          capacity <= small_limit || (sizeof(value_type) == 4 && capacity >= 32u * slots_per_l2);
-        if (use_vector &&
-            (reinterpret_cast<std::uintptr_t>(storage_.data()) & (alignment - 1)) == 0) {
-          auto const grid = cuco::detail::grid_stride_launch_limit(
-            cuco::detail::grid_size(num_keys, 1, cuco::detail::default_stride(), block_size),
-            block_size);
-          detail::open_addressing_ns::contains_vector_window_if_n<block_size>
-            <<<grid, block_size, 0, stream.get()>>>(
-              first, num_keys, stencil, pred, output_begin, container_ref);
-          return;
+  if (use_gfx938_fast_path()) {
+      if constexpr (uses_paired_contains<Ref>) {
+        if constexpr (Ref::bulk_contains_vector_window_enabled) {
+          constexpr auto alignment = cg_size * sizeof(value_type);
+          constexpr auto slots_per_l2 = (8u << 20) / sizeof(value_type);
+          constexpr auto small_limit = (sizeof(value_type) == 4 ? 4u : 1u) * slots_per_l2;
+          auto const capacity = storage_.capacity();
+          // Four-slot reads regress at intermediate capacities and on large 64-bit key tables.
+          auto const use_vector =
+            capacity <= small_limit || (sizeof(value_type) == 4 && capacity >= 32u * slots_per_l2);
+          if (use_vector &&
+              (reinterpret_cast<std::uintptr_t>(storage_.data()) & (alignment - 1)) == 0) {
+            auto const grid = cuco::detail::grid_stride_launch_limit(
+              cuco::detail::grid_size(num_keys, 1, cuco::detail::default_stride(), block_size),
+              block_size);
+            detail::open_addressing_ns::contains_vector_window_if_n<block_size>
+              <<<grid, block_size, 0, stream.get()>>>(
+                first, num_keys, stencil, pred, output_begin, container_ref);
+            return;
+          }
         }
+        auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+        detail::open_addressing_ns::contains_paired_if_n<cg_size, block_size>
+          <<<blocks, block_size, 0, stream.get()>>>(
+            first, num_keys, stencil, pred, output_begin, container_ref);
+        return;
       }
-      auto const blocks = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
-      detail::open_addressing_ns::contains_paired_if_n<cg_size, block_size>
-        <<<blocks, block_size, 0, stream.get()>>>(
-          first, num_keys, stencil, pred, output_begin, container_ref);
-      return;
-    }
+  }
 #endif
 
     detail::open_addressing_ns::contains_if_n<cg_size, block_size>
@@ -1010,24 +1013,26 @@ class open_addressing_impl {
   [[nodiscard]] OutputIt retrieve_all(OutputIt output_begin, cuda::stream_ref stream) const
   {
 #if defined(CUCO_GFX938_RETRIEVE_ALL) && CUCO_GFX938_RETRIEVE_ALL
-    constexpr int block_size = 256;
-    auto const capacity = this->capacity();
-    if (capacity == 0) { return output_begin; }
+  if (use_gfx938_fast_path()) {
+      constexpr int block_size = 256;
+      auto const capacity = this->capacity();
+      if (capacity == 0) { return output_begin; }
 
-    auto counter =
-      detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator(), stream};
-    counter.reset(stream);
-    auto const load =
-      detail::open_addressing_ns::get_slot<has_payload, storage_ref_type>{this->storage_ref()};
-    auto const is_filled = detail::open_addressing_ns::slot_is_filled<has_payload, key_type>{
-      this->empty_key_sentinel(), this->erased_key_sentinel()};
-    auto const grid_size =
-      cuco::detail::bulk_grid_limit_gfx938(cuco::detail::grid_size(capacity, 1, 2, block_size));
-    detail::open_addressing_ns::compact_slots<block_size>
-      <<<grid_size, block_size, 0, stream.get()>>>(
-        capacity, load, is_filled, output_begin, counter.data());
-    return output_begin + counter.load_to_host(stream);
-#else
+      auto counter =
+        detail::counter_storage<size_type, thread_scope, allocator_type>{this->allocator(), stream};
+      counter.reset(stream);
+      auto const load =
+        detail::open_addressing_ns::get_slot<has_payload, storage_ref_type>{this->storage_ref()};
+      auto const is_filled = detail::open_addressing_ns::slot_is_filled<has_payload, key_type>{
+        this->empty_key_sentinel(), this->erased_key_sentinel()};
+      auto const grid_size =
+        cuco::detail::bulk_grid_limit_gfx938(cuco::detail::grid_size(capacity, 1, 2, block_size));
+      detail::open_addressing_ns::compact_slots<block_size>
+        <<<grid_size, block_size, 0, stream.get()>>>(
+          capacity, load, is_filled, output_begin, counter.data());
+      return output_begin + counter.load_to_host(stream);
+  }
+#endif
     using temp_allocator_type =
       typename std::allocator_traits<allocator_type>::template rebind_alloc<char>;
 
@@ -1088,7 +1093,6 @@ class open_addressing_impl {
     temp_allocator.deallocate(reinterpret_cast<char*>(d_num_out), sizeof(size_type), stream);
 
     return output_begin + h_num_out;
-#endif
   }
 
   /**
@@ -1273,7 +1277,8 @@ class open_addressing_impl {
   {
     // Keep the current table alive if allocating the replacement fails.
     auto replacement = storage_type{extent, this->allocator(), stream};
-    auto const old_storage = std::move(storage_);
+    auto old_storage = std::move(storage_);
+    old_storage.set_deallocation_stream(stream);
     storage_.~storage_type();
     new (&storage_) storage_type{std::move(replacement)};
     this->clear_async(stream);
@@ -1401,11 +1406,13 @@ class open_addressing_impl {
 
 #if defined(CUCO_GFX938_PAIRED_COUNT) && CUCO_GFX938_PAIRED_COUNT
     if constexpr (uses_paired_count<Ref>) {
-      auto const groups = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
-      detail::open_addressing_ns::count_paired<IsOuter, cg_size, block_size>
-        <<<cuco::detail::bulk_grid_limit_gfx938(groups), block_size, 0, stream.get()>>>(
-          first, num_keys, counter.data(), container_ref);
-      return counter.load_to_host(stream);
+      if (use_gfx938_fast_path()) {
+        auto const groups = cuco::detail::grid_size(num_keys, cg_size, 2, block_size);
+        detail::open_addressing_ns::count_paired<IsOuter, cg_size, block_size>
+          <<<cuco::detail::bulk_grid_limit_gfx938(groups), block_size, 0, stream.get()>>>(
+            first, num_keys, counter.data(), container_ref);
+        return counter.load_to_host(stream);
+      }
     }
 #endif
 

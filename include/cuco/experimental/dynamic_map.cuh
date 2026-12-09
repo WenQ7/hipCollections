@@ -293,7 +293,7 @@ class dynamic_map {
   bool try_grow_and_update(InputIt first, InputIt last, cuda::stream_ref stream, Update update)
   {
     auto const incoming = cuco::detail::distance(first, last);
-    if (incoming < (1 << 20)) { return false; }
+    if (incoming < (1 << 20) || !cuco::detail::use_gfx938_fast_path()) { return false; }
     auto const count = static_cast<size_type>(incoming);
     auto const limit = capacity() / 2;
     // Let the existing path resolve an inexact size when the batch could fit.

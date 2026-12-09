@@ -172,27 +172,34 @@ set(cuco_wave64_definitions
     CUCO_GFX938_BLOOM_QUERY_GEOMETRY=1
     CUCO_GFX938_BLOOM_SAMPLE_ADD=1
 )
+set(cuco_consumer_archs "$<TARGET_PROPERTY:HIP_ARCHITECTURES>")
+set(cuco_has_gfx936 "$<BOOL:$<FILTER:${cuco_consumer_archs},INCLUDE,^gfx936(:.*)?$>>")
+set(cuco_has_gfx938 "$<BOOL:$<FILTER:${cuco_consumer_archs},INCLUDE,^gfx938(:.*)?$>>")
+set(cuco_has_other_arch "$<BOOL:$<FILTER:${cuco_consumer_archs},EXCLUDE,^gfx93[68](:.*)?$>>")
+set(cuco_has_only_hcu_archs
+    "$<AND:$<OR:${cuco_has_gfx936},${cuco_has_gfx938}>,$<NOT:${cuco_has_other_arch}>>")
 target_compile_definitions(cuco INTERFACE
-    "$<$<STREQUAL:$<TARGET_PROPERTY:HIP_ARCHITECTURES>,gfx938>:${cuco_gfx938_definitions};${cuco_wave64_definitions}>"
-    "$<$<STREQUAL:$<TARGET_PROPERTY:HIP_ARCHITECTURES>,gfx936>:${cuco_wave64_definitions}>")
+    "$<${cuco_has_only_hcu_archs}:${cuco_wave64_definitions}>"
+    "$<$<AND:${cuco_has_only_hcu_archs},${cuco_has_gfx938}>:${cuco_gfx938_definitions}>"
+    "$<$<AND:${cuco_has_only_hcu_archs},${cuco_has_gfx936},${cuco_has_gfx938}>:CUCO_HCU_MIXED_ARCHITECTURES=1>")
 target_include_directories(cuco INTERFACE
     INTERFACE   $<BUILD_INTERFACE:${CUCO_SOURCE_DIR}/include>
                 $<INSTALL_INTERFACE:include>)
 target_link_libraries(cuco INTERFACE CCCL::CCCL hip::device)
 target_compile_features(cuco INTERFACE cxx_std_17 cuda_std_17)
 set(CUCO_CG_SIZE "8" CACHE STRING "Size of cooperative groups")
-target_compile_options(cuco INTERFACE "-DCUCO_CG_SIZE=${CUCO_CG_SIZE}")
+target_compile_definitions(cuco INTERFACE "CUCO_CG_SIZE=${CUCO_CG_SIZE}")
 set(CUCO_TILE_SIZE "4" CACHE STRING "Size of cooperative groups")
-target_compile_options(cuco INTERFACE "-DCUCO_TILE_SIZE=${CUCO_TILE_SIZE}")
+target_compile_definitions(cuco INTERFACE "CUCO_TILE_SIZE=${CUCO_TILE_SIZE}")
 set(CUCO_BLOCK_SIZE "128" CACHE STRING "Size of thread blocks")
-target_compile_options(cuco INTERFACE "-DCUCO_BLOCK_SIZE=${CUCO_BLOCK_SIZE}")
+target_compile_definitions(cuco INTERFACE "CUCO_BLOCK_SIZE=${CUCO_BLOCK_SIZE}")
 set(CUCO_STATIC_SET_CG_SIZE "4" CACHE STRING "Size of cooperative groups for static_set")
-target_compile_options(cuco INTERFACE "-DCUCO_STATIC_SET_CG_SIZE=${CUCO_STATIC_SET_CG_SIZE}")
+target_compile_definitions(cuco INTERFACE "CUCO_STATIC_SET_CG_SIZE=${CUCO_STATIC_SET_CG_SIZE}")
 target_compile_options(cuco INTERFACE "-DHIP_ENABLE_WARP_SYNC_BUILTINS=1")
 target_compile_options(cuco INTERFACE "-DHIP_ENABLE_EXTRA_WARP_SYNC_TYPES=1")
 
 if(USE_WARPSIZE_32)
-  target_compile_options(cuco INTERFACE "-DCUCO_USE_WARPSIZE_32")
+  target_compile_definitions(cuco INTERFACE CUCO_USE_WARPSIZE_32)
 endif()
 # TODO(HIP): This is a hotfix and does not address the underlying weakness in the code, to
 # be revisited later.

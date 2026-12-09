@@ -42,6 +42,7 @@
 #include <cuco/detail/roaring_bitmap/roaring_bitmap_storage.cuh>
 #include <cuco/detail/roaring_bitmap/util.cuh>
 #include <cuco/detail/utility/cuda.cuh>
+#include <cuco/detail/utility/cuda.hpp>
 #include <cuda/functional>
 #include <cuco/utility/traits.hpp>
 #ifdef __HIP_PLATFORM_AMD__
@@ -243,7 +244,8 @@ class roaring_bitmap_impl<cuda::std::uint32_t> {
     auto const contiguous = span == metadata.num_containers - 1;
     // Building one directory per block pays off for large batches that would
     // otherwise search container keys or decode implicit offsets per query.
-    if (!empty() && count >= (1 << 21) && metadata.num_containers <= roaring_directory_entries &&
+    if (cuco::detail::use_gfx938_fast_path() && !empty() && count >= (1 << 21) &&
+        metadata.num_containers <= roaring_directory_entries &&
         (!contiguous || metadata.container_offsets == 0)) {
       if (!contiguous && span < roaring_directory_entries) {
         launch_roaring_directory<roaring_directory_mode::direct>(
@@ -663,7 +665,8 @@ class roaring_bitmap_impl<cuda::std::uint64_t> {
     auto const count = cuda::std::distance(first, last);
 #if defined(CUCO_GFX938_ROARING_DIRECTORY) && CUCO_GFX938_ROARING_DIRECTORY
     auto const& metadata = storage_ref_.metadata();
-    if (!empty() && count >= (1 << 20) && metadata.num_containers > 0 &&
+    if (cuco::detail::use_gfx938_fast_path() && !empty() && count >= (1 << 20) &&
+        metadata.num_containers > 0 &&
         metadata.num_containers <= roaring_directory_entries && metadata.num_buckets <= 32) {
       auto const first_end = (static_cast<cuda::std::uint64_t>(metadata.first_bucket_key) << 16) |
                              metadata.first_bucket_containers.last;

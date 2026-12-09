@@ -569,7 +569,8 @@ static_multiset<Key, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>
     auto const aligned = (reinterpret_cast<std::uintptr_t>(view.storage_ref().data()) & 15u) == 0;
     // Compact tables sustain more independent probes per wave. Use the paired count
     // for large tables, where overlapping their separate window reads hides memory latency.
-    if (n >= (1 << 16) && extent <= max_bytes / sizeof(Key) && extent % window_slots == 0 &&
+    if (detail::use_gfx938_fast_path() && n >= (1 << 16) &&
+        extent <= max_bytes / sizeof(Key) && extent % window_slots == 0 &&
         extent / window_slots > 2 && aligned &&
         view.empty_key_sentinel() == view.erased_key_sentinel()) {
       using divisor = detail::gfx938_bucket_divisor;

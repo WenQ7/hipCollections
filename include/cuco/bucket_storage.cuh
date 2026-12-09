@@ -219,6 +219,12 @@ class bucket_storage {
    */
   [[nodiscard]] constexpr allocator_type allocator() const noexcept;
 
+  /// Orders the eventual deallocation on the stream that last uses the slots.
+  constexpr void set_deallocation_stream(cuda::stream_ref stream) noexcept
+  {
+    slots_.get_deleter().stream_ = stream;
+  }
+
   /**
    * @brief Gets bucket storage reference.
    *
@@ -269,14 +275,13 @@ class bucket_storage {
   struct aligned_deleter {
     value_type* raw_ptr_;
     std::size_t size_;
-    allocator_type& allocator_;
+    allocator_type allocator_;
     cuda::stream_ref stream_;
 
-    void operator()(value_type*) const { allocator_.deallocate(raw_ptr_, size_, stream_); }
+    void operator()(value_type*) { allocator_.deallocate(raw_ptr_, size_, stream_); }
   };
 
-  extent_type extent_;        ///< Storage extent
-  allocator_type allocator_;  ///< Allocator used to (de)allocate slots
+  extent_type extent_;  ///< Storage extent
   /// Pointer to the aligned slot storage
   std::unique_ptr<value_type, aligned_deleter> slots_;
 };

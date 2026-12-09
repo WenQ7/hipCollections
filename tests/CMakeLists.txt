@@ -80,7 +80,8 @@ ConfigureTest(UTILITY_TEST
     utility/storage_test.cu
     utility/fast_int_test.cu
     utility/hash_test.cu
-    utility/probing_scheme_test.cu)
+    utility/probing_scheme_test.cu
+    utility/ref_rebind_test.cu)
 
 ###################################################################################################
 # - static_set tests ------------------------------------------------------------------------------

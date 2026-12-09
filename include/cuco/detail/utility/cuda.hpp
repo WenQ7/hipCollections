@@ -36,11 +36,36 @@
 #include <cuco/detail/utility/cuda.cuh>
 
 #include <cstdint>
+#if defined(CUCO_HCU_MIXED_ARCHITECTURES)
+#include <cstring>
+#endif
 
 namespace cuco {
 namespace detail {
 
 constexpr std::int32_t default_block_size() noexcept { return 128; }
+
+[[nodiscard]] inline bool use_gfx938_fast_path() noexcept
+{
+#if defined(CUCO_HCU_MIXED_ARCHITECTURES)
+  int device = 0;
+  if (hipGetDevice(&device) != hipSuccess) { return false; }
+  static thread_local int cached_device = -1;
+  static thread_local bool cached_gfx938 = false;
+  if (device != cached_device) {
+    hipDeviceProp_t props{};
+    if (hipGetDeviceProperties(&props, device) != hipSuccess) { return false; }
+    cached_gfx938 =
+      std::strncmp(props.gcnArchName, "gfx938", 6) == 0 &&
+      (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':');
+    cached_device = device;
+  }
+  return cached_gfx938;
+#else
+  return true;
+#endif
+}
+
 // These bulk kernels iterate by grid stride; limiting the grid bounds scheduling overhead.
 constexpr index_type bulk_grid_limit_gfx938(index_type blocks) noexcept
 {

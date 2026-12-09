@@ -44,6 +44,7 @@
 #include <thrust/tuple.h>
 
 #include <catch2/catch_template_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 TEMPLATE_TEST_CASE_SIG("dynamic_map: unique sequence",
                        "",
@@ -145,4 +146,38 @@ TEMPLATE_TEST_CASE_SIG("dynamic_map: unique sequence",
     map.insert_or_assign(new_pairs_begin, new_pairs_begin + num_keys);
     REQUIRE(map.size() == 2 * num_keys);
   }
+}
+
+TEMPLATE_TEST_CASE_SIG("dynamic_map grows from a small initial capacity",
+                       "",
+                       ((typename Key, typename T, int dummy), Key, T, dummy),
+                       (int32_t, int32_t, 1),
+                       (int64_t, int64_t, 1))
+{
+  auto const initial_capacity = GENERATE(std::size_t{0}, std::size_t{1'000});
+  constexpr int num_keys      = 50'000;
+  cuco::dynamic_map<Key, T> map{
+    initial_capacity, cuco::empty_key<Key>{-1}, cuco::empty_value<T>{-1}};
+
+  auto const keys = cuda::counting_iterator<Key>{0};
+  auto const pairs = cuda::make_transform_iterator(
+    keys, cuda::proclaim_return_type<cuco::pair<Key, T>>(
+            [] __device__(Key key) { return cuco::pair<Key, T>{key, static_cast<T>(key)}; }));
+
+  SECTION("Explicit reserve grows the table")
+  {
+    map.reserve(num_keys);
+    REQUIRE(map.capacity() > initial_capacity);
+    REQUIRE(map.size() == 0);
+    map.insert(pairs, pairs + num_keys);
+  }
+  SECTION("Insert grows the table") { map.insert(pairs, pairs + num_keys); }
+  SECTION("Insert or assign grows the table") { map.insert_or_assign(pairs, pairs + num_keys); }
+
+  REQUIRE(map.capacity() > initial_capacity);
+  REQUIRE(map.size() == num_keys);
+  thrust::device_vector<T> values(num_keys);
+  map.find(keys, keys + num_keys, values.begin());
+  REQUIRE(cuco::test::equal(
+    values.begin(), values.end(), cuda::counting_iterator<T>{0}, cuda::std::equal_to<T>{}));
 }

@@ -44,7 +44,7 @@
  * - [portable_bitmap64.bin
  * (64-bit)](https://github.com/RoaringBitmap/RoaringFormatSpec/blob/5177ad9/testdata64/portable_bitmap64.bin)
  *
- * @note This example requires the cmake option -DCUCO_DOWNLOAD_ROARING_TESTDATA=ON to be set.
+ * @note This example requires the CMake option `-D CUCO_DOWNLOAD_ROARING_TESTDATA=ON`.
  *
  */
 template <typename KeyType>
@@ -135,7 +135,7 @@ int main()
   return success ? 0 : 1;
 #else
   std::cerr << "This example requires CUCO_ROARING_DATA_DIR to be defined (build with cmake option "
-               "-DCUCO_DOWNLOAD_ROARING_TESTDATA=ON)"
+               "-D CUCO_DOWNLOAD_ROARING_TESTDATA=ON)"
             << std::endl;
   return 1;
 #endif

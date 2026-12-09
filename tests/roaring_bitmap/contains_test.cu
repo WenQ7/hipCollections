@@ -185,7 +185,7 @@ TEST_CASE("roaring_bitmap bulk contains from RoaringFormatSpec testdata", "[roar
 {
 #ifndef CUCO_ROARING_DATA_DIR
   SKIP(
-    "CUCO_ROARING_DATA_DIR is not defined. Configure with -DCUCO_DOWNLOAD_ROARING_TESTDATA=ON to "
+    "CUCO_ROARING_DATA_DIR is not defined. Configure with -D CUCO_DOWNLOAD_ROARING_TESTDATA=ON to "
     "run this test.");
 #else
   std::string const data_dir = CUCO_ROARING_DATA_DIR;

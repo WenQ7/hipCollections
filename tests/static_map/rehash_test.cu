@@ -27,6 +27,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <new>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace {
 template <class T>
@@ -44,6 +47,37 @@ struct capped_allocator : cuco::cuda_allocator<T> {
   {
     if (count > limit) { throw std::bad_alloc{}; }
     return cuco::cuda_allocator<T>::allocate(count, stream);
+  }
+};
+
+struct allocation_audit {
+  inline static std::unordered_set<void const*> live_allocators;
+  inline static std::vector<void*> allocations;
+  inline static std::vector<std::pair<void*, cudaStream_t>> releases;
+  inline static int dead_allocator_calls{};
+};
+
+template <class T>
+struct tracing_allocator : cuco::cuda_allocator<T> {
+  tracing_allocator() { allocation_audit::live_allocators.insert(this); }
+  tracing_allocator(tracing_allocator const&) : tracing_allocator{} {}
+  template <class U>
+  tracing_allocator(tracing_allocator<U> const&) : tracing_allocator{} {}
+  ~tracing_allocator() { allocation_audit::live_allocators.erase(this); }
+
+  T* allocate(std::size_t count, cuda::stream_ref stream)
+  {
+    auto* const ptr = cuco::cuda_allocator<T>::allocate(count, stream);
+    allocation_audit::allocations.push_back(ptr);
+    return ptr;
+  }
+
+  void deallocate(T* ptr, std::size_t, cuda::stream_ref stream)
+  {
+    allocation_audit::dead_allocator_calls +=
+      allocation_audit::live_allocators.count(this) == 0;
+    // Delay the actual free so the test can report a bad stream without racing the migration.
+    allocation_audit::releases.emplace_back(ptr, stream.get());
   }
 };
 }  // namespace
@@ -128,4 +162,38 @@ TEST_CASE("A failed rehash allocation preserves the original table")
   auto const expected = thrust::make_transform_iterator(
     first, cuda::proclaim_return_type<int>([] __device__(int key) { return 2 * key; }));
   REQUIRE(cuco::test::equal(values.begin(), values.end(), expected, cuda::std::equal_to<int>{}));
+}
+
+TEST_CASE("Cross-stream rehash releases old slots in migration order with a live allocator")
+{
+  using map_type = cuco::static_map<int, int, cuco::extent<std::size_t>, cuda::thread_scope_device,
+                                   cuda::std::equal_to<int>,
+                                   cuco::linear_probing<4, cuco::default_hash_function<int>>,
+                                   tracing_allocator<cuda::std::byte>>;
+  allocation_audit::allocations.clear();
+  allocation_audit::releases.clear();
+  allocation_audit::dead_allocator_calls = 0;
+  cudaStream_t allocation_stream{}, migration_stream{};
+  CUCO_CUDA_TRY(hipStreamCreateWithFlags(&allocation_stream, hipStreamNonBlocking));
+  CUCO_CUDA_TRY(hipStreamCreateWithFlags(&migration_stream, hipStreamNonBlocking));
+  void* original_slots = nullptr;
+  {
+    auto map = map_type{1024, cuco::empty_key<int>{-1}, cuco::empty_value<int>{-1},
+                        {}, {}, {}, {}, {}, cuda::stream_ref{allocation_stream}};
+    original_slots = allocation_audit::allocations.front();
+    CUCO_CUDA_TRY(hipStreamSynchronize(allocation_stream));
+    map.rehash(4096, cuda::stream_ref{migration_stream});
+  }
+  CUCO_CUDA_TRY(hipStreamSynchronize(allocation_stream));
+  CUCO_CUDA_TRY(hipStreamSynchronize(migration_stream));
+  for (auto* ptr : allocation_audit::allocations) {
+    CUCO_CUDA_TRY(hipFree(ptr));
+  }
+  CUCO_CUDA_TRY(hipStreamDestroy(allocation_stream));
+  CUCO_CUDA_TRY(hipStreamDestroy(migration_stream));
+
+  REQUIRE(allocation_audit::dead_allocator_calls == 0);
+  REQUIRE(allocation_audit::releases.size() == 2);
+  REQUIRE(allocation_audit::releases.front().first == original_slots);
+  REQUIRE(allocation_audit::releases.front().second == migration_stream);
 }

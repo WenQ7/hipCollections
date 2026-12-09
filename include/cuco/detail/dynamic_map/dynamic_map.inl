@@ -182,10 +182,9 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                     cuda::std::is_same_v<ProbingScheme, default_probe> &&
                     cuda::std::is_same_v<Storage, cuco::storage<1>> &&
                     cuda::std::is_same_v<input_type, value_type>) {
-        if (submaps_.size() == 2) {
+        if (submaps_.size() == 2 && detail::use_gfx938_fast_path()) {
           auto const other_idx = 1 - submap_idx;
           auto const other_empty = submap_sizes_[other_idx] == 0;
-          // Rebinding the hash uses the original empty-key sentinel for both slot states.
           if (other_empty || empty_key_sentinel() == erased_key_sentinel()) {
             submap_sizes_valid_ = false;
             auto const inserted = [&]() -> size_type {
@@ -397,7 +396,10 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
     if (submap_idx < submaps_.size()) {
       submap_capacity = submaps_[submap_idx]->capacity();
     } else {
-      submap_capacity = capacity_;
+      // New submaps must have room for at least one batch even when capacity_ is zero.
+      auto const min_submap_capacity =
+        2 * static_cast<std::size_t>(min_insert_size_ / max_load_factor_);
+      submap_capacity = std::max<std::size_t>(capacity_, min_submap_capacity);
       submap_sizes_.reserve(submaps_.size() + 1);
 
       if (has_erased_key) {
@@ -423,11 +425,11 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                                                       stream));
       }
       submap_sizes_.push_back(0);
-      capacity_ *= 2;
+      capacity_ = 2 * submap_capacity;
     }
 
-    auto const usable_capacity =
-      static_cast<size_type>(max_load_factor_ * submap_capacity) - min_insert_size_;
+    auto const max_size        = static_cast<size_type>(max_load_factor_ * submap_capacity);
+    auto const usable_capacity = max_size > min_insert_size_ ? max_size - min_insert_size_ : 0;
     if (usable_capacity >= n) { break; }
     n -= usable_capacity;
     submap_idx++;
@@ -477,7 +479,8 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
                 cuda::std::is_same_v<Allocator, cuco::cuda_allocator<value_type>> &&
                 Scope == cuda::thread_scope_device) {
     auto const capacity = ref.capacity();
-    if (submaps_.size() == 2 && submaps_[1]->capacity() == capacity &&
+    if (detail::use_gfx938_fast_path() && submaps_.size() == 2 &&
+        submaps_[1]->capacity() == capacity &&
         capacity % 4 == 0 && capacity / 4 <= UINT32_MAX) {
       auto* first_map = submaps_[0]->data();
       auto* second_map = submaps_[1]->data();
@@ -660,87 +663,89 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
   }
 
 #if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
-  using default_probe = cuco::linear_probing<4, cuco::default_hash_function<Key>>;
-  using probe_type = typename cuda::std::iterator_traits<InputIt>::value_type;
-  using slot_type = typename map_type::value_type;
-  if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
-                cuda::std::is_same_v<probe_type, Key> &&
-                cuda::std::is_same_v<ProbingScheme, default_probe> &&
-                cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
-                cuda::std::is_same_v<Storage, cuco::storage<1>> && sizeof(slot_type) == 8) {
-    using view = detail::dynamic_map_ns::packed_find_submap<slot_type>;
-    std::vector<view> host_views;
-    host_views.reserve(submaps_.size());
-    for (auto const& map : submaps_) {
-      auto const capacity = map->capacity();
-      auto const* slots = map->data();
-      if (capacity % 4 != 0 || capacity / 4 < 2 || capacity / 4 > UINT32_MAX ||
-          reinterpret_cast<std::uintptr_t>(slots) % 16 != 0) { break; }
-      host_views.push_back(
-        view{slots, detail::gfx938_bucket_divisor{static_cast<std::uint32_t>(capacity / 4)}});
-    }
-    if (submaps_.size() == 2 && host_views.size() == 2 && num_keys >= (1 << 16)) {
-      constexpr int threads = 256;
-      if constexpr (Scope == cuda::thread_scope_device) {
-        constexpr auto min_slots = (256u << 20) / sizeof(slot_type);
-        auto const total_slots = (std::uint64_t{host_views[0].windows.divisor} +
-                                  host_views[1].windows.divisor) *
-                                 4;
-        // For large batches over large tables, a tile overlaps two lookups and reads the
-        // second submap only on misses in the first.
-        if (num_keys >= (1 << 20) && total_slots >= min_slots &&
-            static_cast<std::uint64_t>(num_keys) >= total_slots / 6) {
-          auto const grid =
-            detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 2, threads));
-          detail::dynamic_map_ns::find_paired_submaps<threads>
-            <<<grid, threads, 0, stream.get()>>>(first,
-                                                num_keys,
-                                                output_begin,
-                                                host_views[0],
-                                                host_views[1],
-                                                hash_function(),
-                                                empty_key_sentinel(),
-                                                erased_key_sentinel(),
-                                                empty_value_sentinel());
-          return;
-        }
+  if (detail::use_gfx938_fast_path()) {
+    using default_probe = cuco::linear_probing<4, cuco::default_hash_function<Key>>;
+    using probe_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+    using slot_type = typename map_type::value_type;
+    if constexpr (cuda::std::is_same_v<Key, std::int32_t> && cuda::std::is_same_v<T, std::int32_t> &&
+                  cuda::std::is_same_v<probe_type, Key> &&
+                  cuda::std::is_same_v<ProbingScheme, default_probe> &&
+                  cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
+                  cuda::std::is_same_v<Storage, cuco::storage<1>> && sizeof(slot_type) == 8) {
+      using view = detail::dynamic_map_ns::packed_find_submap<slot_type>;
+      std::vector<view> host_views;
+      host_views.reserve(submaps_.size());
+      for (auto const& map : submaps_) {
+        auto const capacity = map->capacity();
+        auto const* slots = map->data();
+        if (capacity % 4 != 0 || capacity / 4 < 2 || capacity / 4 > UINT32_MAX ||
+            reinterpret_cast<std::uintptr_t>(slots) % 16 != 0) { break; }
+        host_views.push_back(
+          view{slots, detail::gfx938_bucket_divisor{static_cast<std::uint32_t>(capacity / 4)}});
       }
-      auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 1, threads));
-      detail::dynamic_map_ns::find_parallel_submaps<threads>
-        <<<grid, threads, 0, stream.get()>>>(first,
-                                            num_keys,
-                                            output_begin,
-                                            host_views[0],
-                                            host_views[1],
-                                            hash_function(),
-                                            empty_key_sentinel(),
-                                            erased_key_sentinel(),
-                                            empty_value_sentinel());
-      return;
-    }
-    if (host_views.size() == submaps_.size()) {
-      using allocator = typename std::allocator_traits<Allocator>::template rebind_alloc<view>;
-      auto view_alloc = allocator{alloc_};
-      auto* views = view_alloc.allocate(host_views.size(), stream);
-      CUCO_CUDA_TRY(cudaMemcpyAsync(views,
-                                    host_views.data(),
-                                    sizeof(view) * host_views.size(),
-                                    cudaMemcpyHostToDevice,
-                                    stream.get()));
-      constexpr int threads = 256;
-      auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 1, 1, threads));
-      detail::dynamic_map_ns::find_packed_windows<threads>
-        <<<grid, threads, 0, stream.get()>>>(first,
-                                            num_keys,
-                                            output_begin,
-                                            views,
-                                            static_cast<std::uint32_t>(host_views.size()),
-                                            hash_function(),
-                                            empty_key_sentinel(),
-                                            erased_key_sentinel(),
-                                            empty_value_sentinel());
-      view_alloc.deallocate(views, host_views.size(), stream);
-      return;
+      if (submaps_.size() == 2 && host_views.size() == 2 && num_keys >= (1 << 16)) {
+        constexpr int threads = 256;
+        if constexpr (Scope == cuda::thread_scope_device) {
+          constexpr auto min_slots = (256u << 20) / sizeof(slot_type);
+          auto const total_slots = (std::uint64_t{host_views[0].windows.divisor} +
+                                    host_views[1].windows.divisor) *
+                                   4;
+          // For large batches over large tables, a tile overlaps two lookups and reads the
+          // second submap only on misses in the first.
+          if (num_keys >= (1 << 20) && total_slots >= min_slots &&
+              static_cast<std::uint64_t>(num_keys) >= total_slots / 6) {
+            auto const grid =
+              detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 2, threads));
+            detail::dynamic_map_ns::find_paired_submaps<threads>
+              <<<grid, threads, 0, stream.get()>>>(first,
+                                                  num_keys,
+                                                  output_begin,
+                                                  host_views[0],
+                                                  host_views[1],
+                                                  hash_function(),
+                                                  empty_key_sentinel(),
+                                                  erased_key_sentinel(),
+                                                  empty_value_sentinel());
+            return;
+          }
+        }
+        auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 1, threads));
+        detail::dynamic_map_ns::find_parallel_submaps<threads>
+          <<<grid, threads, 0, stream.get()>>>(first,
+                                              num_keys,
+                                              output_begin,
+                                              host_views[0],
+                                              host_views[1],
+                                              hash_function(),
+                                              empty_key_sentinel(),
+                                              erased_key_sentinel(),
+                                              empty_value_sentinel());
+        return;
+      }
+      if (host_views.size() == submaps_.size()) {
+        using allocator = typename std::allocator_traits<Allocator>::template rebind_alloc<view>;
+        auto view_alloc = allocator{alloc_};
+        auto* views = view_alloc.allocate(host_views.size(), stream);
+        CUCO_CUDA_TRY(cudaMemcpyAsync(views,
+                                      host_views.data(),
+                                      sizeof(view) * host_views.size(),
+                                      cudaMemcpyHostToDevice,
+                                      stream.get()));
+        constexpr int threads = 256;
+        auto const grid = detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 1, 1, threads));
+        detail::dynamic_map_ns::find_packed_windows<threads>
+          <<<grid, threads, 0, stream.get()>>>(first,
+                                              num_keys,
+                                              output_begin,
+                                              views,
+                                              static_cast<std::uint32_t>(host_views.size()),
+                                              hash_function(),
+                                              empty_key_sentinel(),
+                                              erased_key_sentinel(),
+                                              empty_value_sentinel());
+        view_alloc.deallocate(views, host_views.size(), stream);
+        return;
+      }
     }
   }
 #endif
@@ -856,14 +861,16 @@ dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>:
   if (submaps_.size() == 1) { return submaps_.front()->retrieve_all(keys_out, values_out, stream); }
 
 #if defined(CUCO_GFX938_RETRIEVE_ALL) && CUCO_GFX938_RETRIEVE_ALL
-  // Each submap can compact its contiguous storage without looking up a submap per slot.
-  for (auto const& submap : submaps_) {
-    auto const end = submap->retrieve_all(keys_out, values_out, stream);
-    keys_out = end.first;
-    values_out = end.second;
+  if (detail::use_gfx938_fast_path()) {
+    // Each submap can compact its contiguous storage without looking up a submap per slot.
+    for (auto const& submap : submaps_) {
+      auto const end = submap->retrieve_all(keys_out, values_out, stream);
+      keys_out = end.first;
+      values_out = end.second;
+    }
+    return {keys_out, values_out};
   }
-  return {keys_out, values_out};
-#else
+#endif
   // Multiple submaps: use kernel
   using slot_type = typename map_type::value_type;
 
@@ -936,7 +943,6 @@ dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>:
   counter_allocator.deallocate(d_num_out, 1, stream);
 
   return {keys_out + h_num_out, values_out + h_num_out};
-#endif
 }
 
 }  // namespace cuco

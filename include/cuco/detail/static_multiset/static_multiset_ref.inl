@@ -291,6 +291,7 @@ static_multiset_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators..
 {
   return static_multiset_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, NewOperators...>{
     cuco::empty_key<Key>{this->empty_key_sentinel()},
+    cuco::erased_key<Key>{this->erased_key_sentinel()},
     this->key_eq(),
     this->probing_scheme(),
     {},
@@ -310,6 +311,7 @@ static_multiset_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators..
 {
   return static_multiset_ref<Key, Scope, NewKeyEqual, ProbingScheme, StorageRef, Operators...>{
     cuco::empty_key<Key>{this->empty_key_sentinel()},
+    cuco::erased_key<Key>{this->erased_key_sentinel()},
     key_equal,
     this->probing_scheme(),
     {},
@@ -334,6 +336,7 @@ static_multiset_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators..
                              cuda::std::decay_t<decltype(probing_scheme)>,
                              StorageRef,
                              Operators...>{cuco::empty_key<Key>{this->empty_key_sentinel()},
+                                           cuco::erased_key<Key>{this->erased_key_sentinel()},
                                            this->key_eq(),
                                            probing_scheme,
                                            {},
@@ -350,17 +353,15 @@ __device__ constexpr auto
 static_multiset_ref<Key, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>::make_copy(
   CG tile, bucket_type* const memory_to_use, cuda_thread_scope<NewScope> scope) const noexcept
 {
-  auto const storage_ref = this->storage_ref().make_copy(tile, memory_to_use);
-  return static_multiset_ref<Key,
-                             NewScope,
-                             KeyEqual,
-                             ProbingScheme,
-                             decltype(storage_ref),
-                             Operators...>{cuco::empty_key<Key>{this->empty_key_sentinel()},
-                                           this->key_eq(),
-                                           this->probing_scheme(),
-                                           scope,
-                                           storage_ref};
+  auto* const slots = reinterpret_cast<value_type*>(memory_to_use);
+  impl_.make_copy(tile, slots);
+  return static_multiset_ref<Key, NewScope, KeyEqual, ProbingScheme, StorageRef, Operators...>{
+    cuco::empty_key<Key>{this->empty_key_sentinel()},
+    cuco::erased_key<Key>{this->erased_key_sentinel()},
+    this->key_eq(),
+    this->probing_scheme(),
+    scope,
+    storage_ref_type{this->extent(), slots}};
 }
 
 template <typename Key,
