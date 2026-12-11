@@ -25,6 +25,7 @@
 #include <thrust/device_vector.h>
 
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #ifndef CUCO_BENCH_HASH_REPEATS
@@ -69,23 +70,27 @@ constexpr __host__ __device__ void hash_result_aggregate(cuda::std::array<uint32
   agg[3] += hash_val[3];
 }
 
-template <int32_t BlockSize, typename Hasher, typename OutputIt>
-__global__ void hash_bench_kernel(Hasher hash,
-                                  cuco::detail::index_type n,
-                                  OutputIt out)
+template <int32_t BlockSize, typename Hasher, typename Index, typename OutputIt>
+__global__ void hash_bench_kernel(Hasher hash, Index full_rounds, Index tail, OutputIt out)
 {
-  cuco::detail::index_type const gid         = BlockSize * blockIdx.x + threadIdx.x;
-  cuco::detail::index_type const loop_stride = gridDim.x * BlockSize;
-  cuco::detail::index_type idx               = gid;
-  typename Hasher::result_type agg           = {};
+  Index const gid    = BlockSize * blockIdx.x + threadIdx.x;
+  Index const stride = gridDim.x * BlockSize;
+  Index idx          = gid;
+  typename Hasher::result_type agg{};
 
-  while (idx < n) {
+  auto const accumulate_key = [&] {
     typename Hasher::argument_type key(idx);
     for (int i = 0; i < hash_repeats; ++i) {
       hash_result_aggregate(agg, hash(key));
     }
-    idx += loop_stride;
+  };
+
+  // All threads process the full rounds. Only the last round depends on the thread index.
+  for (Index round = 0; round < full_rounds; ++round) {
+    accumulate_key();
+    idx += stride;
   }
+  if (gid < tail) { accumulate_key(); }
 
   out[gid] = agg;
 }
@@ -98,16 +103,28 @@ void hash_eval(nvbench::state& state, nvbench::type_list<Hash>)
 {
   constexpr auto block_size     = 256;
   auto const num_keys           = state.get_int64("NumInputs");
-  auto const requested_blocks = (num_keys + block_size - 1) / block_size;
+  if (num_keys <= 0) {
+    state.skip("NumInputs must be positive");
+    return;
+  }
+  auto const requested_blocks = 1 + (num_keys - 1) / block_size;
   auto const grid_size = requested_blocks < 2048 ? requested_blocks : 2048;
+  auto const stride = grid_size * block_size;
+  auto const full_rounds = num_keys / stride;
+  auto const tail = num_keys % stride;
 
-  thrust::device_vector<typename Hash::result_type> hash_values(grid_size * block_size);
+  thrust::device_vector<typename Hash::result_type> hash_values(stride);
 
   state.add_element_count(num_keys);
 
   state.exec([&](nvbench::launch& launch) {
-    hash_bench_kernel<block_size><<<grid_size, block_size, 0, launch.get_stream()>>>(
-      Hash{}, num_keys, hash_values.begin());
+    if (num_keys <= std::numeric_limits<uint32_t>::max()) {
+      hash_bench_kernel<block_size><<<grid_size, block_size, 0, launch.get_stream()>>>(
+        Hash{}, static_cast<uint32_t>(full_rounds), static_cast<uint32_t>(tail), hash_values.begin());
+    } else {
+      hash_bench_kernel<block_size><<<grid_size, block_size, 0, launch.get_stream()>>>(
+        Hash{}, static_cast<uint64_t>(full_rounds), static_cast<uint64_t>(tail), hash_values.begin());
+    }
   });
 }
 
