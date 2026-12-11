@@ -169,6 +169,46 @@ struct grouped_erase_deleter {
   void operator()(void* storage) const noexcept { (void)hipFreeAsync(storage, stream); }
 };
 
+template <int Threads, class Slot, class Hash>
+CUCO_KERNEL __launch_bounds__(Threads) void erase_grouped_single_table(
+  std::int32_t const* keys, index_type count, Slot* slots, gfx938_bucket_divisor windows,
+  Hash hash, std::int32_t empty_key, std::int32_t erased_key, std::int32_t empty_value)
+{
+  auto const tile = cooperative_groups::tiled_partition<4>(cooperative_groups::this_thread_block());
+  auto const rank = tile.thread_rank();
+  using atomic_word = cuda::atomic_ref<std::uint64_t, cuda::thread_scope_device>;
+  auto const tombstone = cuda::std::bit_cast<std::uint64_t>(Slot{erased_key, empty_value});
+
+  // Each block works on a contiguous part of the grouped key range.
+  constexpr int tiles = Threads / 4;
+  auto const all_tiles = grid_stride() / 4;
+  auto const chunk = ((count - 1) / all_tiles + 1) * tiles;
+  auto const start = static_cast<index_type>(blockIdx.x) * chunk;
+  auto const stop = cuda::std::min(count, start + chunk);
+  for (auto i = start + threadIdx.x / 4; i < stop; i += tiles) {
+    auto const key = keys[i];
+    if (key == empty_key || key == erased_key) { continue; }
+    auto const home = windows.remainder(hash(key));
+    auto window = home;
+    do {
+      auto* ptr = reinterpret_cast<std::uint64_t*>(slots + std::size_t{window} * 4 + rank);
+      auto atom = atomic_word{*ptr};
+      auto observed = atom.load(cuda::memory_order_relaxed);
+      auto const stored = cuda::std::bit_cast<Slot>(observed).first;
+      auto const hits = tile.ballot(stored == key);
+      if (hits) {
+        if (rank == static_cast<unsigned>(__ffs(static_cast<int>(hits)) - 1)) {
+          while (!atom.compare_exchange_strong(observed, tombstone, cuda::memory_order_relaxed) &&
+                 cuda::std::bit_cast<Slot>(observed).first == key) {}
+        }
+        break;
+      }
+      if (tile.any(stored == empty_key)) { break; }
+      if (++window == windows.divisor) { window = 0; }
+    } while (window != home);
+  }
+}
+
 template <class Slot, class InputIt, class Hash, class Allocator>
 bool try_grouped_erase(InputIt first,
                        cuco::detail::index_type n,

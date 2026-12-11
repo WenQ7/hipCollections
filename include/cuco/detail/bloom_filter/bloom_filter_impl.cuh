@@ -856,6 +856,69 @@ class bloom_filter_impl {
   }
 #endif
 
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  template <class InputIt, class OutputIt>
+  __host__ bool try_compact_query(InputIt first, InputIt last, OutputIt output,
+                                  cuda::stream_ref stream) const noexcept
+  {
+    if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout &&
+                  thrust::is_contiguous_iterator<InputIt>::value &&
+                  thrust::is_contiguous_iterator<OutputIt>::value) {
+      using value_type = typename cuda::std::iterator_traits<OutputIt>::value_type;
+      using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+      if constexpr (sizeof(value_type) == 1 && (cuda::std::is_same_v<value_type, bool> ||
+                                                 cuda::std::is_same_v<value_type, std::uint8_t>)) {
+        auto const blocks = static_cast<cuda::std::size_t>(num_blocks_);
+        auto const count = cuco::detail::distance(first, last);
+        if (blocks < (1u << 20) || blocks > (1u << 22) || (blocks & (blocks - 1)) != 0 ||
+            count < static_cast<cuco::detail::index_type>(32 * blocks) || count > UINT32_MAX ||
+            policy_.pattern_bits() != words_per_block || !cuco::detail::use_gfx938_fast_path()) {
+          return false;
+        }
+
+        auto* const out = thrust::unwrap_contiguous_iterator(output);
+        auto const out_address = reinterpret_cast<std::uintptr_t>(out);
+        auto const input_address =
+          reinterpret_cast<std::uintptr_t>(thrust::unwrap_contiguous_iterator(first));
+        auto const words_address = reinterpret_cast<std::uintptr_t>(words_);
+        auto const overlaps_output = [&](std::uintptr_t address, std::size_t bytes) {
+          return address <= out_address ? out_address - address < bytes
+                                        : address - out_address < static_cast<std::size_t>(count);
+        };
+        if (overlaps_output(input_address, static_cast<std::size_t>(count) * sizeof(input_type)) ||
+            overlaps_output(words_address, blocks * words_per_block * sizeof(word_type))) {
+          return false;
+        }
+
+        // Use the beginning of the output as scratch. Pack the displaced results into
+        // the following bytes until the compact blocks are no longer needed.
+        constexpr int threads = cuco::detail::default_block_size();
+        auto const projection_bytes = static_cast<uint32_t>(16 * blocks);
+        if ((out_address & 15u) != 0) { return false; }
+
+        bloom_filter_ns::prepare_compact<threads>
+          <<<(blocks + threads - 1) / threads, threads, 0, stream.get()>>>(
+            static_cast<uint32_t>(blocks), reinterpret_cast<unsigned char*>(out), *this);
+        auto const grid = cuco::detail::bulk_grid_limit_gfx938(
+          cuco::detail::grid_size(count - projection_bytes, 1, 1, threads));
+        bloom_filter_ns::probe_compact<threads>
+          <<<grid, threads, 0, stream.get()>>>(
+            first, static_cast<uint32_t>(count), projection_bytes, out,
+            static_cast<uint32_t>(blocks - 1), *this);
+        auto const unpack_grid = cuco::detail::bulk_grid_limit_gfx938(
+          cuco::detail::grid_size(projection_bytes / 16u, 1, 1, threads));
+        bloom_filter_ns::unpack_compact_results<threads>
+          <<<unpack_grid, threads, 0, stream.get()>>>(
+            projection_bytes, reinterpret_cast<unsigned char*>(out));
+        return true;
+      }
+    }
+    return false;
+  }
+#endif
+
   template <class InputIt, class OutputIt>
   __host__ void contains_async(InputIt first,
                                InputIt last,
@@ -864,6 +927,9 @@ class bloom_filter_impl {
   {
 #if defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
   defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    if (try_compact_query(first, last, output_begin, stream)) { return; }
+#endif
     if constexpr (bloom_filter_ns::has_coverage_mask<policy_type> && !has_configured_layout) {
       constexpr auto blocks_per_l2 = (8u << 20) / (words_per_block * sizeof(word_type));
       auto const n = cuco::detail::distance(first, last);
@@ -944,6 +1010,47 @@ class bloom_filter_impl {
     auto const matches = first_matches | (second_matches << 1);
     return matches & tile.shfl_xor(matches, 1);
   }
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+  __device__ void compact_block(uint32_t block, unsigned char* projection) const
+  {
+    auto const words = vec_load_words<8>(block * 8u);
+    unsigned present = 1;
+    // With at least 2^20 power-of-two blocks, the block index determines the first four bits.
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      present &= words[i] >> ((block >> (5 * i)) & 31u);
+    }
+    cuda::std::array<uint32_t, 4> compact;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      compact[i] = present ? words[i + 4] : 0u;
+    }
+    auto* const dst = projection + block * sizeof(compact);
+    __builtin_memcpy(__builtin_assume_aligned(dst, 16), &compact, sizeof(compact));
+  }
+
+  template <class ProbeKey>
+  [[nodiscard]] __device__ bool compact_contains(ProbeKey const& key,
+                                                 unsigned char const* projection,
+                                                 uint32_t block_mask) const
+  {
+    auto const hash = policy_.hash(key);
+    auto const block = static_cast<uint32_t>(hash) & block_mask;
+    auto const bits = static_cast<uint32_t>(hash >> 20);
+    cuda::std::array<uint32_t, 4> words;
+    auto const* src = projection + block * sizeof(words);
+    __builtin_memcpy(&words, __builtin_assume_aligned(src, 16), sizeof(words));
+    unsigned present = 1;
+#pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+      present &= words[i] >> ((bits >> (5 * i)) & 31u);
+    }
+    return present != 0;
+  }
+#endif
 
   template <class ProbeKey>
   [[nodiscard]] __device__ bool contains_single_bits(ProbeKey const& key) const

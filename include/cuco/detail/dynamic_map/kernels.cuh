@@ -533,7 +533,7 @@ CUCO_KERNEL __launch_bounds__(Threads) void find_parallel_submaps(
 }
 
 template <int Threads, class Slot, class InputIt, class OutputIt, class Hash>
-CUCO_KERNEL __launch_bounds__(Threads) void find_paired_submaps(
+CUCO_KERNEL __launch_bounds__(Threads) void find_quad_submaps(
   InputIt first,
   cuco::detail::index_type n,
   OutputIt output,
@@ -548,7 +548,7 @@ CUCO_KERNEL __launch_bounds__(Threads) void find_paired_submaps(
   using atomic_slot = cuda::atomic_ref<bits_type const, cuda::thread_scope_device>;
   static_assert(alignof(Slot) >= atomic_slot::required_alignment);
   constexpr int tile_size         = 4;
-  constexpr int queries_per_block = Threads / tile_size * 2;
+  constexpr int queries_per_block = Threads / tile_size * 4;
   auto const tile = cg::tiled_partition<tile_size>(cg::this_thread_block());
   auto const rank = tile.thread_rank();
   auto const blocks_span = static_cast<cuco::detail::index_type>(gridDim.x) * queries_per_block;
@@ -577,39 +577,50 @@ CUCO_KERNEL __launch_bounds__(Threads) void find_paired_submaps(
     } while (true);
   };
 
-  for (auto i = start + (threadIdx.x / tile_size) * 2; i < end; i += queries_per_block) {
-    std::int32_t const key0 = *(first + i);
-    std::int32_t const key1 = i + 1 < end ? *(first + i + 1) : empty_key;
-    auto const valid0       = key0 != empty_key && key0 != erased_key;
-    auto const valid1       = key1 != empty_key && key1 != erased_key;
-    auto const hash0        = hash(key0);
-    auto const hash1        = hash(key1);
-    auto const home0        = first_map.windows.remainder(hash0);
-    auto const home1        = first_map.windows.remainder(hash1);
-    auto word0              = valid0 ? read(first_map, home0) : bits_type{};
-    auto word1              = valid1 ? read(first_map, home1) : bits_type{};
-    // Issue both initial loads before resolving either probe.
+  for (auto i = start + (threadIdx.x / tile_size) * 4; i < end; i += queries_per_block) {
+    // Each lane loads and hashes one query, then shares it with the other lanes.
+    auto const own = i + rank < end ? static_cast<std::int32_t>(*(first + i + rank)) : empty_key;
+    auto const hashed = hash(own);
+    std::int32_t keys[4], result[4];
+    std::uint32_t hashes[4], home[4];
+    bits_type words[4];
+    bool active[4];
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+      keys[j] = tile.shfl(own, j);
+      hashes[j] = tile.shfl(hashed, j);
+      active[j] = keys[j] != empty_key && keys[j] != erased_key;
+      home[j] = first_map.windows.remainder(hashes[j]);
+      words[j] = active[j] ? read(first_map, home[j]) : bits_type{};
+    }
 #if defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("" : "+v"(word0), "+v"(word1));
+    asm volatile("" : "+v"(words[0]), "+v"(words[1]), "+v"(words[2]), "+v"(words[3]));
 #endif
-    auto result0 = valid0 ? finish(first_map, home0, key0, word0) : empty_value;
-    auto result1 = valid1 ? finish(first_map, home1, key1, word1) : empty_value;
-    auto const need0 = valid0 && result0 == empty_value;
-    auto const need1 = valid1 && result1 == empty_value;
-    if (need0 || need1) {
-      auto const next0 = second_map.windows.remainder(hash0);
-      auto const next1 = second_map.windows.remainder(hash1);
-      auto next_word0  = need0 ? read(second_map, next0) : bits_type{};
-      auto next_word1  = need1 ? read(second_map, next1) : bits_type{};
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+      result[j] = active[j] ? finish(first_map, home[j], keys[j], words[j]) : empty_value;
+      active[j] &= result[j] == empty_value;
+    }
+    // Only queries that missed the first submap load a window from the second.
+    if (active[0] || active[1] || active[2] || active[3]) {
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        home[j] = second_map.windows.remainder(hashes[j]);
+        words[j] = active[j] ? read(second_map, home[j]) : bits_type{};
+      }
 #if defined(__HIP_DEVICE_COMPILE__)
-      asm volatile("" : "+v"(next_word0), "+v"(next_word1));
+      asm volatile("" : "+v"(words[0]), "+v"(words[1]), "+v"(words[2]), "+v"(words[3]));
 #endif
-      if (need0) { result0 = finish(second_map, next0, key0, next_word0); }
-      if (need1) { result1 = finish(second_map, next1, key1, next_word1); }
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        if (active[j]) { result[j] = finish(second_map, home[j], keys[j], words[j]); }
+      }
     }
     if (rank == 0) {
-      *(output + i) = result0;
-      if (i + 1 < end) { *(output + i + 1) = result1; }
+#pragma unroll
+      for (unsigned j = 0; j < 4; ++j) {
+        if (i + j < end) { *(output + i + j) = result[j]; }
+      }
     }
   }
 }

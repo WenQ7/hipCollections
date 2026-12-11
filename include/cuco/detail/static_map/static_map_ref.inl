@@ -501,6 +501,14 @@ class operator_impl<
 
   static constexpr bool erase_free_insert_enabled = true;
 
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+  static constexpr bool bulk_grouped_insert_enabled =
+    cg_size == 4 && bucket_size == 1 && sizeof(key_type) == 4 && sizeof(T) == 4 &&
+    cuda::std::is_integral_v<key_type> && cuda::std::is_integral_v<T> &&
+    cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<key_type>> &&
+    cuda::std::is_same_v<ProbingScheme, cuco::linear_probing<4, cuco::default_hash_function<key_type>>>;
+#endif
+
   template <typename Value, typename ParentCG>
   __device__ bool insert_without_erased(
     cooperative_groups::thread_block_tile<cg_size, ParentCG> group, Value value) noexcept
@@ -1386,6 +1394,32 @@ class operator_impl<
     cg_size == 4 and bucket_size == 1 and sizeof(key_type) == 4 and
     (cuda::std::is_same_v<typename base_type::mapped_type, cuda::std::uint32_t> or
      cuda::std::is_same_v<typename base_type::mapped_type, cuda::std::int32_t>);
+#endif
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+  static constexpr bool bulk_linear_find_enabled =
+    bulk_find_payload_enabled && cuda::std::is_integral_v<key_type> &&
+    cuda::std::is_same_v<KeyEqual, cuda::std::equal_to<key_type>> &&
+    cuda::std::is_same_v<ProbingScheme, cuco::linear_probing<4, cuco::default_hash_function<key_type>>>;
+
+  template <class ParentCG>
+  [[nodiscard]] __device__ auto find_linear_payload(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    key_type key, gfx938_bucket_divisor windows) const noexcept
+  {
+    auto const& ref = static_cast<ref_type const&>(*this);
+    return ref.impl_.find_linear_payload(group, key, windows);
+  }
+
+  template <class ParentCG>
+  [[nodiscard]] __device__ auto find_linear_payloads(
+    cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+    key_type a, key_type b, key_type c, key_type d, gfx938_bucket_divisor windows) const noexcept
+  {
+    auto const& ref = static_cast<ref_type const&>(*this);
+    return ref.impl_.find_linear_payloads(group, a, b, c, d, windows);
+  }
 #endif
 
   /**

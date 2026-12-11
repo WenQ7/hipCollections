@@ -36,6 +36,7 @@
 #include "hip/hip_runtime.h"
 
 #include <cuco/cuda_runtime_api.h>
+#include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 
 #if defined(__HIP_PLATFORM_NVIDIA__) or defined(__HIP_PLATFORM_NVCC__)
@@ -670,6 +671,40 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void find_paired_if_n(
     }
   }
 }
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+template <int CGSize, int BlockSize, class InputIt, class OutputIt, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void find_linear_n(
+  InputIt first, uint32_t count, OutputIt output, gfx938_bucket_divisor windows, Ref ref)
+{
+  auto const tile = cooperative_groups::tiled_partition<CGSize>(
+    cooperative_groups::this_thread_block());
+  constexpr uint32_t tiles = BlockSize / CGSize;
+  auto const stride = static_cast<uint32_t>(cuco::detail::grid_stride() / CGSize * 4);
+  auto const block_start = static_cast<uint32_t>(blockIdx.x) * tiles * 4;
+  auto const write = tile.thread_rank() == 0;
+  for (auto i = block_start + threadIdx.x / CGSize; i < count;) {
+    if (count - i > 3 * tiles) {
+      auto const values = ref.find_linear_payloads(
+        tile, *(first + i), *(first + i + tiles), *(first + i + 2 * tiles),
+        *(first + i + 3 * tiles), windows);
+      if (write) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) { *(output + i + j * tiles) = values[j]; }
+      }
+    } else {
+      for (unsigned j = 0; j < 4 && count - i > j * tiles; ++j) {
+        auto const index = i + j * tiles;
+        auto const found = ref.find_linear_payload(tile, *(first + index), windows);
+        if (write) { *(output + index) = found; }
+      }
+    }
+    if (count - i <= stride) { break; }
+    i += stride;
+  }
+}
+#endif
 
 /**
  * @brief Inserts all elements in the range `[first, last)`.

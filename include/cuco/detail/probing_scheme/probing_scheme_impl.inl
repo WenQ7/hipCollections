@@ -116,7 +116,8 @@ class probing_iterator {
   {
     auto const start = group.shfl(curr_index_, source_rank);
     auto const step  = group.shfl(step_size_, source_rank);
-    return {start - source_rank + group.thread_rank(), step, upper_bound_};
+    auto const index = static_cast<size_type>(start - source_rank + group.thread_rank());
+    return {index, step, upper_bound_};
   }
 #endif
 

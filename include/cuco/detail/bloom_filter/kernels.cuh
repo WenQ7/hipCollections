@@ -297,6 +297,62 @@ CUCO_KERNEL __launch_bounds__(BlockSize) void contains_paired_stencil_n(
   }
 }
 
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_BLOOM_QUERY_GEOMETRY) && CUCO_GFX938_BLOOM_QUERY_GEOMETRY && \
+  defined(CUCO_GFX938_BLOOM_COVERAGE) && CUCO_GFX938_BLOOM_COVERAGE
+template <int BlockSize, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void prepare_compact(
+  uint32_t num_blocks, unsigned char* projection, Ref ref)
+{
+  auto const block = BlockSize * blockIdx.x + threadIdx.x;
+  if (block < num_blocks) { ref.compact_block(block, projection); }
+}
+
+template <int BlockSize, class InputIt, class Output, class Ref>
+CUCO_KERNEL __launch_bounds__(BlockSize) void probe_compact(
+  InputIt first, uint32_t count, uint32_t projection_bytes, Output* output,
+  uint32_t block_mask, Ref ref)
+{
+  auto* const bytes = reinterpret_cast<unsigned char*>(output);
+  auto const stride = static_cast<uint32_t>(cuco::detail::grid_stride());
+  for (auto i = static_cast<uint32_t>(cuco::detail::global_thread_id());
+       i < count - projection_bytes;
+       i += stride) {
+    auto const remaining = projection_bytes + i;
+    auto const found = ref.compact_contains(*(first + remaining), bytes, block_mask);
+    if (i < projection_bytes) {
+      auto const first_found = ref.compact_contains(*(first + i), bytes, block_mask);
+      bytes[remaining] = static_cast<unsigned char>(found | (first_found << 1));
+    } else {
+      output[remaining] = static_cast<Output>(found);
+    }
+  }
+}
+
+template <int BlockSize>
+CUCO_KERNEL __launch_bounds__(BlockSize) void unpack_compact_results(
+  uint32_t projection_bytes, unsigned char* output)
+{
+  constexpr auto bytes_per_vector = 16u;
+  constexpr auto low_bit_mask = 0x01010101u;
+  auto const stride = static_cast<uint32_t>(cuco::detail::grid_stride()) * bytes_per_vector;
+  auto const start = static_cast<uint32_t>(cuco::detail::global_thread_id()) * bytes_per_vector;
+  for (auto offset = start; offset < projection_bytes; offset += stride) {
+    auto* const first = __builtin_assume_aligned(output + offset, bytes_per_vector);
+    auto* const second = __builtin_assume_aligned(output + projection_bytes + offset, bytes_per_vector);
+    uint32_t packed[4], first_values[4], second_values[4];
+    __builtin_memcpy(packed, second, bytes_per_vector);
+#pragma unroll
+    for (unsigned word = 0; word < 4; ++word) {
+      first_values[word] = (packed[word] >> 1) & low_bit_mask;
+      second_values[word] = packed[word] & low_bit_mask;
+    }
+    __builtin_memcpy(first, first_values, bytes_per_vector);
+    __builtin_memcpy(second, second_values, bytes_per_vector);
+  }
+}
+#endif
+
 template <int BlockSize, class InputIt, class StencilIt, class Predicate, class OutputIt, class Ref>
 CUCO_KERNEL __launch_bounds__(BlockSize) void contains_single_bits_if(
   InputIt first, cuco::detail::index_type n, StencilIt stencil, Predicate pred, OutputIt output,

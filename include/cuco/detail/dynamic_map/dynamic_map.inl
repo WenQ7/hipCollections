@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -690,13 +691,13 @@ void dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Stor
           auto const total_slots = (std::uint64_t{host_views[0].windows.divisor} +
                                     host_views[1].windows.divisor) *
                                    4;
-          // For large batches over large tables, a tile overlaps two lookups and reads the
+          // For large batches over large tables, a tile overlaps four lookups and reads the
           // second submap only on misses in the first.
           if (num_keys >= (1 << 20) && total_slots >= min_slots &&
               static_cast<std::uint64_t>(num_keys) >= total_slots / 6) {
             auto const grid =
-              detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 2, threads));
-            detail::dynamic_map_ns::find_paired_submaps<threads>
+              detail::bulk_grid_limit_gfx938(detail::grid_size(num_keys, 4, 4, threads));
+            detail::dynamic_map_ns::find_quad_submaps<threads>
               <<<grid, threads, 0, stream.get()>>>(first,
                                                   num_keys,
                                                   output_begin,
@@ -862,6 +863,33 @@ dynamic_map<Key, T, Extent, Scope, KeyEqual, ProbingScheme, Allocator, Storage>:
 
 #if defined(CUCO_GFX938_RETRIEVE_ALL) && CUCO_GFX938_RETRIEVE_ALL
   if (detail::use_gfx938_fast_path()) {
+    if (submaps_.size() == 2) {
+      using index_type = detail::index_type;
+      constexpr auto max_slots = static_cast<std::size_t>(std::numeric_limits<index_type>::max());
+      auto const first_capacity = submaps_[0]->capacity();
+      auto const second_capacity = submaps_[1]->capacity();
+      if (first_capacity <= max_slots && second_capacity <= max_slots - first_capacity) {
+        auto const split = static_cast<index_type>(first_capacity);
+        auto const total = split + static_cast<index_type>(second_capacity);
+        auto const* first_slots = submaps_[0]->data();
+        auto const* second_slots = submaps_[1]->data();
+        auto const load = [=] __device__(index_type index) {
+          auto const slot = index < split ? first_slots[index] : second_slots[index - split];
+          return thrust::tuple{slot.first, slot.second};
+        };
+        auto const filled = detail::open_addressing_ns::slot_is_filled<true, key_type>{
+          empty_key_sentinel(), erased_key_sentinel()};
+        detail::counter_storage<std::size_t, Scope, Allocator> counter{alloc_, stream};
+        counter.reset(stream);
+        constexpr int threads = 256;
+        auto const grid = detail::bulk_grid_limit_gfx938(1 + (total - 1) / (2 * threads));
+        detail::open_addressing_ns::compact_slots<threads>
+          <<<grid, threads, 0, stream.get()>>>(total, load, filled,
+             thrust::make_zip_iterator(keys_out, values_out), counter.data());
+        auto const count = counter.load_to_host(stream);
+        return {keys_out + count, values_out + count};
+      }
+    }
     // Each submap can compact its contiguous storage without looking up a submap per slot.
     for (auto const& submap : submaps_) {
       auto const end = submap->retrieve_all(keys_out, values_out, stream);

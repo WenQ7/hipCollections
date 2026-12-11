@@ -34,6 +34,7 @@
 #pragma once
 
 #include <cuco/detail/equal_wrapper.cuh>
+#include <cuco/detail/probing_scheme/gfx938_bucket_divisor.cuh>
 #include <cuco/detail/probing_scheme/probing_scheme_base.cuh>
 #include <cuco/detail/utility/cuda.cuh>
 #include <cuco/extent.cuh>
@@ -1125,7 +1126,66 @@ class open_addressing_ref_impl {
                            find_loaded<true>(group, second_key, second, unpack_find_bucket(bits_b))};
   }
 
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+  template <class Group>
+  [[nodiscard]] __device__ auto find_linear_payload(
+    Group group, key_type key, gfx938_bucket_divisor windows) const noexcept
+  {
+    auto const probe = make_linear_probe(group, key, windows);
+    return find_loaded<true>(group, key, probe, load_find_bucket<true>(*probe));
+  }
+
+  template <class Group>
+  [[nodiscard]] __device__ auto find_linear_payloads(
+    Group group, key_type a, key_type b, key_type c, key_type d,
+    gfx938_bucket_divisor windows) const noexcept
+  {
+    using output_type = decltype(this->empty_value_sentinel());
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    // Each lane computes a start index. Issue the four bucket reads before following any probe.
+    auto const rank = group.thread_rank();
+    auto const key = rank < 2 ? (rank == 0 ? a : b) : (rank == 2 ? c : d);
+    auto const probe = make_linear_probe(group, key, windows);
+    auto const first = probe.broadcast_start(group, 0);
+    auto const second = probe.broadcast_start(group, 1);
+    auto const third = probe.broadcast_start(group, 2);
+    auto const fourth = probe.broadcast_start(group, 3);
+    auto bits_a = load_packed_find_bucket(*first);
+    auto bits_b = load_packed_find_bucket(*second);
+    auto bits_c = load_packed_find_bucket(*third);
+    auto bits_d = load_packed_find_bucket(*fourth);
+    asm volatile("" : "+v"(bits_a), "+v"(bits_b), "+v"(bits_c), "+v"(bits_d));
+    return cuda::std::array<output_type, 4>{
+      find_loaded<true>(group, a, first, unpack_find_bucket(bits_a)),
+      find_loaded<true>(group, b, second, unpack_find_bucket(bits_b)),
+      find_loaded<true>(group, c, third, unpack_find_bucket(bits_c)),
+      find_loaded<true>(group, d, fourth, unpack_find_bucket(bits_d))};
+#else
+    return cuda::std::array<output_type, 4>{find_linear_payload(group, a, windows),
+                                           find_linear_payload(group, b, windows),
+                                           find_linear_payload(group, c, windows),
+                                           find_linear_payload(group, d, windows)};
+#endif
+  }
+#endif
+
  private:
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+  template <class Group>
+  [[nodiscard]] __device__ auto make_linear_probe(
+    Group group, key_type key, gfx938_bucket_divisor windows) const noexcept
+  {
+    auto const hash = probing_scheme_.hash_function()(key);
+    using narrow_extent = cuco::extent<uint32_t>;
+    constexpr auto width = cg_size * bucket_size;
+    auto const start = windows.remainder(hash) * width + group.thread_rank() * bucket_size;
+    return probing_iterator<narrow_extent, true>{
+      start, width, narrow_extent{windows.divisor * width}};
+  }
+#endif
+
   template <class Group, class ProbeKey>
   [[nodiscard]] __device__ auto make_find_probe_pair(Group group,
                                                      ProbeKey first,

@@ -4,7 +4,10 @@
 #pragma once
 
 #if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+#include <cuco/detail/dynamic_map/gfx938_erase.cuh>
 #include <cuco/detail/dynamic_map/gfx938_grow_assign.cuh>
+#include <cuco/detail/probing_scheme/gfx938_grouped_batch.cuh>
+#include <thrust/type_traits/is_contiguous_iterator.h>
 #endif
 #include <cuco/detail/error.hpp>
 #include <cuco/detail/utils.hpp>
@@ -186,9 +189,8 @@ class dynamic_map {
              cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}})
   {
     if (first == last) { return; }
-    count_is_exact_   = false;
-    has_erased_slots_ = true;
-    map_.erase(first, last, stream);
+    erase_async(first, last, stream);
+    CUCO_CUDA_TRY(cudaStreamSynchronize(stream.get()));
   }
 
   template <class InputIt>
@@ -199,6 +201,34 @@ class dynamic_map {
     if (first == last) { return; }
     count_is_exact_   = false;
     has_erased_slots_ = true;
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+    if constexpr (supports_packed_table && std::is_same_v<input_type, key_type> &&
+                  thrust::is_contiguous_iterator<InputIt>::value) {
+      auto const count = cuco::detail::distance(first, last);
+      auto const slots = capacity();
+      if (count >= (1 << 22) && count <= INT32_MAX && slots >= (1u << 24) &&
+          slots <= UINT32_MAX && static_cast<std::uint64_t>(count) >= slots / 8 &&
+          empty_key_sentinel() != erased_key_sentinel() && cuco::detail::use_gfx938_fast_path()) {
+        auto const windows = cuco::detail::gfx938_bucket_divisor{
+          static_cast<std::uint32_t>(slots / 4)};
+        auto const hash = hash_function();
+        constexpr cuco::detail::index_type chunk_limit = 1 << 24;
+        auto const erase_grouped = [&](key_type const* keys, cuco::detail::index_type items) {
+          constexpr int threads = 256;
+          auto const grid = cuda::std::min<cuco::detail::index_type>(
+            cuco::detail::grid_size(items, 4, 1, threads), 131072);
+          cuco::detail::dynamic_map_ns::erase_grouped_single_table<threads>
+            <<<grid, threads, 0, stream.get()>>>(keys, items, map_.data(), windows, hash,
+               empty_key_sentinel(), erased_key_sentinel(), empty_value_sentinel());
+        };
+        first += cuco::detail::group_by_home_windows(
+          thrust::unwrap_contiguous_iterator(first), count, chunk_limit, windows,
+          cuda::std::identity{}, hash, stream, erase_grouped);
+        if (first == last) { return; }
+      }
+    }
+#endif
     map_.erase_async(first, last, stream);
   }
 
@@ -279,14 +309,17 @@ class dynamic_map {
   }
 
 #if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
-  template <class InputIt>
-  static constexpr bool supports_bulk_growth =
+  static constexpr bool supports_packed_table =
     std::is_same_v<Key, std::int32_t> && std::is_same_v<T, std::int32_t> &&
     std::is_same_v<Extent, cuco::extent<std::size_t>> && Scope == cuda::thread_scope_device &&
     std::is_same_v<KeyEqual, cuda::std::equal_to<Key>> &&
     std::is_same_v<ProbingScheme, cuco::linear_probing<4, cuco::default_hash_function<Key>>> &&
     std::is_same_v<Allocator, cuco::cuda_allocator<value_type>> &&
-    std::is_same_v<Storage, cuco::storage<1>> &&
+    std::is_same_v<Storage, cuco::storage<1>>;
+
+  template <class InputIt>
+  static constexpr bool supports_bulk_growth =
+    supports_packed_table &&
     std::is_same_v<typename cuda::std::iterator_traits<InputIt>::value_type, value_type>;
 
   template <bool AssignIncomingFirst, class InputIt, class Update>
@@ -333,17 +366,18 @@ class dynamic_map {
                                        : make_replacement(cuco::erased_key<Key>{erased});
 
     constexpr int threads = 256;
-    auto const insert = [&](auto input, auto n) {
+    auto const insert = [&](auto input, auto n, auto try_home_first) {
       auto const blocks = cuco::detail::bulk_grid_limit_gfx938(
         cuco::detail::grid_size(n, 1, 1, threads));
       auto const divisor = cuco::detail::gfx938_bucket_divisor{static_cast<std::uint32_t>(windows)};
-      cuco::detail::dynamic_map_ns::insert_into_fresh_table<threads>
+      cuco::detail::dynamic_map_ns::insert_into_fresh_table<threads, decltype(try_home_first)::value>
         <<<blocks, threads, 0, stream.get()>>>(input, n, replacement.data(), divisor,
-                                               hash_function(), empty, erased);
+                                               hash_function(), empty, erased,
+                                               empty_value_sentinel());
     };
     // Assignments take precedence over old payloads. Find and apply must see the old table first.
-    if constexpr (AssignIncomingFirst) { insert(first, incoming); }
-    if (live != 0) { insert(map_.data(), capacity()); }
+    if constexpr (AssignIncomingFirst) { insert(first, incoming, std::true_type{}); }
+    if (live != 0) { insert(map_.data(), capacity(), std::false_type{}); }
     if constexpr (AssignIncomingFirst) {
       CUCO_CUDA_TRY(cudaStreamSynchronize(stream.get()));
     } else {

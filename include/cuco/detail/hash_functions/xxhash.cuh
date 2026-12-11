@@ -131,6 +131,27 @@ struct XXHash_32 {
   constexpr result_type __host__ __device__ compute_hash(cuda::std::byte const* bytes,
                                                          Extent size) const noexcept
   {
+#if defined(__gfx938__) && defined(__HIP_DEVICE_COMPILE__)
+    // Issue tail reads before the 16-byte stripe loop so they can overlap its arithmetic.
+    auto const tail_size = static_cast<unsigned>(size % 4);
+    auto const suffix = static_cast<std::size_t>(size) & ~std::size_t{3};
+    std::uint32_t two_bytes{};
+    std::uint32_t last_byte{};
+    if (tail_size >= 2) { two_bytes = load_chunk<std::uint16_t>(bytes + suffix, 0); }
+    if (tail_size & 1u) {
+      last_byte = cuda::std::to_integer<std::uint32_t>(bytes[suffix + (tail_size & 2u)]);
+    }
+
+    auto const tail_bytes = static_cast<std::size_t>(size) & 15u;
+    auto const tail_offset = static_cast<std::size_t>(size) - tail_bytes;
+    std::uint64_t word_pair{};
+    std::uint32_t word{};
+    if (tail_bytes & 8u) { word_pair = load_chunk<std::uint64_t>(bytes + tail_offset, 0); }
+    if (tail_bytes & 4u) {
+      word = load_chunk<std::uint32_t>(bytes + tail_offset + (tail_bytes & 8u), 0);
+    }
+#endif
+
     std::size_t offset = 0;
     std::uint32_t h32{};
 
@@ -168,6 +189,15 @@ struct XXHash_32 {
     h32 += size;
 
 #if (defined(__gfx936__) || defined(__gfx938__)) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(__gfx938__)
+    if (tail_bytes & 8u) {
+      h32 = rotl32(h32 + static_cast<std::uint32_t>(word_pair) * prime3, 17) * prime4;
+      h32 = rotl32(h32 + static_cast<std::uint32_t>(word_pair >> 32) * prime3, 17) * prime4;
+    }
+    if (tail_bytes & 4u) {
+      h32 = rotl32(h32 + word * prime3, 17) * prime4;
+    }
+#else
     // Start the suffix reads before mixing the remaining complete words.
     auto const tail_size = static_cast<unsigned>(size % 4);
     auto const suffix    = static_cast<std::size_t>(size) & ~std::size_t{3};
@@ -190,6 +220,7 @@ struct XXHash_32 {
       auto const word = load_chunk<std::uint32_t>(bytes, offset / 4);
       h32 = rotl32(h32 + word * prime3, 17) * prime4;
     }
+#endif
 
     if (tail_size >= 2) {
       h32 = rotl32(multiply_add<Extent, prime5>(two_bytes & 255u, h32), 11) * prime1;

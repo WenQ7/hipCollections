@@ -36,6 +36,9 @@
 #include <cuco/detail/__config>
 #include <cuco/detail/open_addressing/functors.cuh>
 #include <cuco/detail/open_addressing/kernels.cuh>
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+#include <cuco/detail/open_addressing/gfx938_grouped_insert.cuh>
+#endif
 #include <cuco/detail/storage/counter_storage.cuh>
 #include <cuco/detail/utility/cuda.hpp>
 #include <cuco/detail/utility/memcpy_async.hpp>
@@ -61,6 +64,7 @@ namespace cub = hipcub;
 #include <thrust/iterator/constant_iterator.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/type_traits/is_contiguous_iterator.h>
 
 #include <cmath>
 #include <cstdint>
@@ -98,6 +102,26 @@ inline constexpr bool uses_paired_count = false;
 template <class Ref>
 inline constexpr bool uses_paired_count<
   Ref, cuda::std::void_t<decltype(Ref::bulk_count_pair_enabled)>> = Ref::bulk_count_pair_enabled;
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+template <class Ref, class = void>
+inline constexpr bool uses_grouped_insert = false;
+
+template <class Ref>
+inline constexpr bool uses_grouped_insert<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_grouped_insert_enabled)>> =
+  Ref::bulk_grouped_insert_enabled;
+#endif
+
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+template <class Ref, class = void>
+inline constexpr bool uses_linear_find = false;
+
+template <class Ref>
+inline constexpr bool uses_linear_find<
+  Ref, cuda::std::void_t<decltype(Ref::bulk_linear_find_enabled)>> = Ref::bulk_linear_find_enabled;
+#endif
 
 template <class Ref, class Launch>
 void dispatch_insert(Ref const& ref, Launch launch)
@@ -365,6 +389,30 @@ class open_addressing_impl {
                     Ref container_ref,
                     cuda::stream_ref stream) noexcept
   {
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT
+    using input_type = typename cuda::std::iterator_traits<InputIt>::value_type;
+    if constexpr (uses_grouped_insert<Ref> && cuda::std::is_same_v<input_type, value_type> &&
+                  thrust::is_contiguous_iterator<InputIt>::value &&
+                  cuda::std::is_same_v<Allocator, cuco::cuda_allocator<value_type>> &&
+                  Scope == cuda::thread_scope_device &&
+                  (!cuda::std::is_signed_v<size_type> || sizeof(size_type) > sizeof(uint32_t))) {
+      auto const count = cuco::detail::distance(first, last);
+      auto const slots = storage_.capacity();
+      if (count >= (1 << 23) && count <= INT32_MAX && slots >= (1 << 24) &&
+          slots <= UINT32_MAX && static_cast<std::uint64_t>(count) >= slots / cg_size &&
+          use_gfx938_fast_path() &&
+          cuco::detail::bitwise_compare(container_ref.empty_key_sentinel(),
+                                        container_ref.erased_key_sentinel()) &&
+          open_addressing_ns::try_grouped_insert(
+            thrust::unwrap_contiguous_iterator(first),
+            count,
+            gfx938_bucket_divisor{static_cast<std::uint32_t>(slots / cg_size)},
+            container_ref,
+            stream)) {
+        return;
+      }
+    }
+#endif
     auto const always_true = cuda::constant_iterator<bool>{true};
     this->insert_if_async(first, last, always_true, cuda::std::identity{}, container_ref, stream);
   }
@@ -703,6 +751,26 @@ class open_addressing_impl {
                   Ref container_ref,
                   cuda::stream_ref stream) const noexcept
   {
+#if defined(CUCO_GFX938_GRID_LIMIT) && CUCO_GFX938_GRID_LIMIT && \
+  defined(CUCO_GFX938_PAIRED_FIND) && CUCO_GFX938_PAIRED_FIND
+    using probe_key = typename cuda::std::iterator_traits<InputIt>::value_type;
+    if constexpr (uses_linear_find<Ref> && cuda::std::is_same_v<probe_key, key_type> &&
+                  (!cuda::std::is_signed_v<size_type> || sizeof(size_type) > sizeof(uint32_t))) {
+      auto const count = cuco::detail::distance(first, last);
+      auto const slots = storage_.capacity();
+      if (use_gfx938_fast_path() && count >= (1u << 19) && count <= UINT32_MAX &&
+          slots >= (1u << 20) && slots <= UINT32_MAX) {
+        constexpr int threads = 256;
+        auto const grid = cuco::detail::grid_stride_launch_limit(
+          cuco::detail::grid_size(count, cg_size, 4, threads), threads);
+        auto const windows = gfx938_bucket_divisor{static_cast<uint32_t>(slots / cg_size)};
+        detail::open_addressing_ns::find_linear_n<cg_size, threads>
+          <<<grid, threads, 0, stream.get()>>>(
+            first, static_cast<uint32_t>(count), output_begin, windows, container_ref);
+        return;
+      }
+    }
+#endif
     auto const always_true = cuda::constant_iterator<bool>{true};
 
     this->find_if_async(first,
